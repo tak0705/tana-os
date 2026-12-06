@@ -94,41 +94,52 @@ halt:
     .align 11
     .global vectors
 vectors:
-    b       exc_handler         // EL1t 同期例外
+    b       panic_entry         // EL1t 同期例外
     .align 7
-    b       exc_handler         // EL1t IRQ
+    b       panic_entry         // EL1t IRQ
     .align 7
-    b       exc_handler         // EL1t FIQ
+    b       panic_entry         // EL1t FIQ
     .align 7
-    b       exc_handler         // EL1t エラー
+    b       panic_entry         // EL1t エラー
     .align 7
-    b       exc_handler         // EL1h 同期例外
+    b       panic_entry         // EL1h 同期例外
     .align 7
     b       irq_entry           // EL1h IRQ ← タイマ割り込みはここに来る
     .align 7
-    b       exc_handler         // EL1h FIQ
+    b       panic_entry         // EL1h FIQ
     .align 7
-    b       exc_handler         // EL1h エラー
+    b       panic_entry         // EL1h エラー
     .align 7
-    b       exc_handler         // 下位レベル（AArch64）同期例外
+    b       panic_entry         // 下位レベル（AArch64）同期例外
     .align 7
-    b       exc_handler         // 下位レベル IRQ
+    b       panic_entry         // 下位レベル IRQ
     .align 7
-    b       exc_handler         // 下位レベル FIQ
+    b       panic_entry         // 下位レベル FIQ
     .align 7
-    b       exc_handler         // 下位レベル エラー
+    b       panic_entry         // 下位レベル エラー
     .align 7
-    b       exc_handler         // 下位レベル（AArch32）同期例外
+    b       panic_entry         // 下位レベル（AArch32）同期例外
     .align 7
-    b       exc_handler         // 下位レベル IRQ
+    b       panic_entry         // 下位レベル IRQ
     .align 7
-    b       exc_handler         // 下位レベル FIQ
+    b       panic_entry         // 下位レベル FIQ
     .align 7
-    b       exc_handler         // 下位レベル エラー
+    b       panic_entry         // 下位レベル エラー
 
-// 想定外の例外が来たら、とりあえず止まる（今はまだ何もできない）
-exc_handler:
-    b       exc_handler
+// ============================================================
+// panic_entry ― 想定外の例外が来たときの入口（自作クラッシュ画面）
+// 例外の情報（どこで・なぜ落ちたか）をレジスタから拾って
+// C の panic_c() に渡す。panic_c は戻ってこない。
+// ============================================================
+
+    .section ".text"
+    .global panic_entry
+panic_entry:
+    mrs     x0, elr_el1         // 落ちた場所（戻りアドレス）
+    mrs     x1, esr_el1         // 落ちた理由
+    mrs     x2, far_el1         // 関係したアドレス（メモリ系の例外）
+    bl      panic_c
+    b       panic_entry         // 万一戻ってきたら、ここで止まる
 
 // ============================================================
 // irq_entry ― IRQ が来たときの入口
@@ -178,3 +189,43 @@ irq_entry:
     ldp     x0, x1, [sp, #0]
     add     sp, sp, #256
     eret                        // 割り込み前の場所に戻る
+
+// ============================================================
+// secondary_entry ― コア1〜3 の入口
+// ファームウェアは、スピンテーブル（0xD8 / 0xE0 / 0xE8 番地）に
+// 行き先アドレスが書かれるまで、他のコアを待機させている。
+// コア0 が kernel_main の中でこのアドレスを書くと、
+// 待っていたコアがここから動き出す。
+// ============================================================
+
+    .section ".text"
+    .global secondary_entry
+secondary_entry:
+    mrs     x19, mpidr_el1      // 自分のコア番号（x19 に保持）
+    and     x19, x19, #3
+
+    // スタック：コアごとに _start の下を 4KB ずつずらして使う
+    ldr     x0, =_start
+    sub     x0, x0, x19, lsl #12
+    mov     sp, x0
+    msr     sp_el1, x0
+
+    // EL1 に落とす（コア0 と同じ手順）
+    mrs     x0, CurrentEL
+    lsr     x0, x0, #2
+    cmp     x0, #2
+    b.ne    sec_el1
+    mov     x0, #(1 << 31)
+    msr     hcr_el2, x0
+    mov     x0, #0x3c5
+    msr     spsr_el2, x0
+    adr     x0, sec_el1
+    msr     elr_el2, x0
+    eret
+
+sec_el1:
+    ldr     x0, =vectors
+    msr     vbar_el1, x0
+    mov     x0, x19             // 第1引数 = コア番号
+    bl      secondary_main      // C側の本体（kernel.c）
+    b       halt

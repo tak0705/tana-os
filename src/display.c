@@ -28,6 +28,7 @@
 #define MBOX_REQUEST   0
 
 #define TAG_GET_BOARD_SERIAL 0x00010004  // ボードのシリアル番号を聞く
+#define TAG_GET_TEMPERATURE  0x00030006  // CPU の温度を聞く
 #define TAG_SET_PHYSICAL     0x00048003
 #define TAG_SET_VIRTUAL      0x00048004
 #define TAG_SET_DEPTH        0x00048005
@@ -71,6 +72,26 @@ unsigned long board_serial(void)
     if (!mbox_call(MBOX_CHAN_PROP))
         return 0;
     return ((unsigned long)mbox[6] << 32) | (unsigned long)mbox[5];
+}
+
+// CPU の温度（display.h の宣言に対応）
+unsigned int board_temp_milli(int *ok)
+{
+    mbox[0] = 8 * 4;
+    mbox[1] = MBOX_REQUEST;
+    mbox[2] = TAG_GET_TEMPERATURE;
+    mbox[3] = 8;
+    mbox[4] = 8;
+    mbox[5] = 0;   // 温度センサの番号（0 = SoC 本体）
+    mbox[6] = 0;   // 返事：温度（ミリ°C）
+    mbox[7] = TAG_LAST;
+
+    if (!mbox_call(MBOX_CHAN_PROP) || mbox[6] == 0) {
+        *ok = 0;
+        return 0;
+    }
+    *ok = 1;
+    return mbox[6];
 }
 
 // ---- フレームバッファ ----
@@ -155,6 +176,19 @@ static void flush(void)
     }
 }
 
+// バックバッファの一部（四角い範囲）だけを画面へ写す。
+// コアごとに担当エリアが違うので、担当分だけ写せば衝突しない。
+static void flush_region(int x0, int y0, int x1, int y1)
+{
+    int x, y;
+    for (y = y0; y < y1; y++) {
+        unsigned int *dst = (unsigned int *)(lfb + (unsigned int)y * pitch) + x0;
+        unsigned int *src = &backbuf[(unsigned int)y * fb_w + (unsigned int)x0];
+        for (x = x0; x < x1; x++)
+            *dst++ = *src++;
+    }
+}
+
 // 四角形を塗りつぶす
 static void fill_rect(int x, int y, int w, int h, unsigned int color)
 {
@@ -184,6 +218,18 @@ static void fill_gradient(unsigned int top, unsigned int bottom)
         unsigned int c = mix_color(top, bottom, y, fb_h);
         for (x = 0; x < fb_w; x++)
             draw_pixel((int)x, (int)y, c);
+    }
+}
+
+// 指定した四角の中だけグラデーションを塗り直す（コアごとの担当分）
+static void fill_gradient_region(int x0, int y0, int x1, int y1,
+                                 unsigned int top, unsigned int bottom)
+{
+    int x, y;
+    for (y = y0; y < y1; y++) {
+        unsigned int c = mix_color(top, bottom, (unsigned int)y, fb_h);
+        for (x = x0; x < x1; x++)
+            draw_pixel(x, y, c);
     }
 }
 
@@ -264,25 +310,60 @@ static void draw_arc(int cx, int cy, int r, int thick,
     }
 }
 
+// 直線を描く（ブレゼンハム法：少しずつ進みながら点を打つ）
+static void draw_line(int x0, int y0, int x1, int y1, int thick,
+                      unsigned int color)
+{
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int sx = 1, sy = 1, err;
+
+    if (dx < 0) { dx = -dx; sx = -1; }
+    if (dy < 0) { dy = -dy; sy = -1; }
+    err = dx - dy;
+
+    for (;;) {
+        fill_circle(x0, y0, thick, color);
+        if (x0 == x1 && y0 == y1)
+            break;
+        {
+            int e2 = 2 * err;
+            if (e2 > -dy) { err -= dy; x0 += sx; }
+            if (e2 < dx)  { err += dx; y0 += sy; }
+        }
+    }
+}
+
+// 汗のしずく（丸を3つ重ねた形）
+static void draw_droplet(int x, int y, unsigned int color)
+{
+    fill_circle(x, y + 7, 7, color);
+    fill_circle(x, y, 4, color);
+    fill_circle(x, y - 6, 2, color);
+}
+
 // ---- 「種」から決まる乱数もどき ----
 // 本物の乱数と違い、種が同じなら必ず同じ順番で数が出る。
 // だから「同じボードでは同じ絵」になる。
-static unsigned long rng_state;
+// 状態は呼び出し側が持つ（コアごとに別々の顔を作るため）。
+struct rng {
+    unsigned long s;
+};
 
-static unsigned long rng_next(void)
+static unsigned long rng_next(struct rng *r)
 {
-    unsigned long x = rng_state;
+    unsigned long x = r->s;
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
-    rng_state = x;
+    r->s = x;
     return x;
 }
 
 // 0 〜 n-1 のどれか1つを（種に従って）返す
-static unsigned int rng_range(unsigned int n)
+static unsigned int rng_range(struct rng *r, unsigned int n)
 {
-    return (unsigned int)(rng_next() % n);
+    return (unsigned int)(rng_next(r) % n);
 }
 
 // ---- 文字描画 ----
@@ -335,6 +416,14 @@ static void draw_centered(int y, const char *s, unsigned int color, int scale)
     draw_string(x, y, s, color, scale);
 }
 
+// 指定した中心 x にそろえて文字列を描く（画面左半分用など）
+static void draw_centered_at(int center_x, int y, const char *s,
+                             unsigned int color, int scale)
+{
+    int x = center_x - text_width(s, scale) / 2;
+    draw_string(x, y, s, color, scale);
+}
+
 // ---- カラーパレット（種で1つ選ぶ） ----
 struct palette {
     unsigned int bg_top, bg_bottom;
@@ -353,69 +442,44 @@ static const struct palette palettes[4] = {
 // display_init で受け取った名前と種を覚えておく
 static const char *saved_name;
 static unsigned long saved_seed;
+static int fb_ready;   // フレームバッファの準備ができたか（panic 用）
 
-// 1フレームぶんを描く。tick は 100ミリ秒単位の経過時間で、
-// 衛星ドットの回転と、まばたきのタイミングに使う。
-static void render(unsigned long tick)
+// 顔を1つ描く（本体の顔にも、コアごとの小さい顔にも使う共通部品）。
+// dots_base は衛星ドットの数の下限、dot_speed は回る速さ。
+static void draw_face(struct rng *rng, int cx, int cy, int R,
+                      const struct palette *pal, unsigned long tick,
+                      int sweat, int hot, int dots_base, int dot_speed)
 {
     const unsigned int WHITE = 0x00FFFFFF;
-    const unsigned int GRAY = 0x008899AA;
-    const unsigned int STAR = 0x00445566;
-    const struct palette *pal;
-    int cx = 960, cy = 380;
-    int R, i, n_dots;
-    char seed_line[24];
-    char tick_line[16];
-    const char hexd[] = "0123456789ABCDEF";
-    unsigned long v;
-
-    // 種をセットして、数回空回し（最初の値の偏りをならす）。
-    // 毎フレーム同じ手順で始めるので、顔の基本形は変わらない。
-    rng_state = saved_seed | 1;
-    for (i = 0; i < 8; i++)
-        rng_next();
-
-    pal = &palettes[rng_range(4)];
-
-    // 背景グラデーション
-    fill_gradient(pal->bg_top, pal->bg_bottom);
-
-    // 星空のような点々
-    for (i = 0; i < 110; i++) {
-        int x = (int)rng_range(1920);
-        int y = (int)rng_range(760);
-        int r = 1 + (int)rng_range(2);
-        fill_circle(x, y, r, STAR);
-    }
-
-    // 顔の大きさは種で決まる
-    R = 170 + (int)rng_range(70);
+    int i, n_dots;
 
     // 周りを回る衛星ドット（tick で角度が進む＝回って見える）
-    n_dots = 5 + (int)rng_range(5);
+    n_dots = dots_base + (int)rng_range(rng, 5);
     for (i = 0; i < n_dots; i++) {
-        int ang = i * 360 / n_dots + (int)rng_range(40)
-                + (int)(tick * 2);   // 100ms ごとに2度進む
-        int orbit = R + 46 + (int)rng_range(30);
+        int ang = i * 360 / n_dots + (int)rng_range(rng, 40)
+                + (int)(tick * dot_speed);
+        int orbit = R + R * 27 / 100 + (int)rng_range(rng, (unsigned int)(R * 17 / 100 + 1));
         int x = cx + cos_deg(ang) * orbit / 1024;
         int y = cy + sin_deg(ang) * orbit / 1024;
-        int r = 5 + (int)rng_range(13);
+        int r = R * 3 / 100 + (int)rng_range(rng, (unsigned int)(R * 7 / 100 + 1));
         fill_circle(x, y, r, pal->acc[i % 4]);
     }
 
     // 顔の輪郭（太い円）
-    draw_arc(cx, cy, R, 12 + (int)rng_range(8), 0, 359, pal->acc[0]);
+    draw_arc(cx, cy, R, R * 6 / 100 + (int)rng_range(rng, (unsigned int)(R * 4 / 100 + 1)),
+             0, 359, pal->acc[0]);
 
     // 顔の内側の円盤
     fill_circle(cx, cy, R * 45 / 100, pal->acc[1]);
 
-    // 目：普段は丸、約4秒に1回まばたきする（閉じると横棒になる）
+    // 目：普段は丸、約4秒に1回まばたきする（閉じると横棒になる）。
+    // 暑い（65°C以上）ときも横棒＝ぐったりした目になる。
     {
-        int eye_r = 13 + (int)rng_range(9);
+        int eye_r = R * 7 / 100 + (int)rng_range(rng, (unsigned int)(R * 4 / 100 + 1));
         int eye_dx = R * 38 / 100;
         int eye_y = cy - R * 8 / 100;
-        if ((tick % 40) >= 37) {
-            // まばたき中：横棒
+        if ((tick % 40) >= 37 || hot) {
+            // 閉じた目：横棒
             fill_rect(cx - eye_dx - eye_r, eye_y - 2, eye_r * 2, 5, WHITE);
             fill_rect(cx + eye_dx - eye_r, eye_y - 2, eye_r * 2, 5, WHITE);
         } else {
@@ -424,11 +488,77 @@ static void render(unsigned long tick)
         }
     }
 
-    // 口（下半分の円弧＝笑顔）
-    draw_arc(cx, cy, R * 58 / 100, 9 + (int)rng_range(5), 25, 155, WHITE);
+    // 口：普段は笑顔の円弧。暑いときは真一文字。
+    if (hot) {
+        fill_rect(cx - R * 30 / 100, cy + R * 38 / 100, R * 60 / 100, 8, WHITE);
+    } else {
+        draw_arc(cx, cy, R * 58 / 100,
+                 R * 5 / 100 + (int)rng_range(rng, 5), 25, 155, WHITE);
+    }
+
+    // 汗マーク：45°C以上で右上に1つ、65°C以上で両側に（本体の顔だけ）
+    if (sweat) {
+        int d = R + 22;
+        draw_droplet(cx + cos_deg(315) * d / 1024,
+                     cy + sin_deg(315) * d / 1024, 0x0066CCFF);
+        if (hot)
+            draw_droplet(cx + cos_deg(225) * d / 1024,
+                         cy + sin_deg(225) * d / 1024, 0x0066CCFF);
+    }
+}
+
+// コア0 のフレーム：画面左側に本体の顔＋名前などを描く
+static void render_main(unsigned long tick)
+{
+    const unsigned int WHITE = 0x00FFFFFF;
+    const unsigned int GRAY = 0x008899AA;
+    const unsigned int STAR = 0x00445566;
+    const struct palette *pal;
+    struct rng rng;
+    int cx = 620, cy = 400;
+    int R, i;
+    unsigned int temp_mc = 0;
+    int temp_ok = 0, sweat, hot;
+    char seed_line[24];
+    char tick_line[16];
+    const char hexd[] = "0123456789ABCDEF";
+    unsigned long v;
+
+    // 種をセットして、数回空回し（最初の値の偏りをならす）。
+    // 毎フレーム同じ手順で始めるので、顔の基本形は変わらない。
+    rng.s = saved_seed | 1;
+    for (i = 0; i < 8; i++)
+        rng_next(&rng);
+
+    pal = &palettes[rng_range(&rng, 4)];
+
+    // CPU の温度を読む。45°C以上で汗、65°C以上で本格的に暑い顔になる。
+#ifdef FORCE_TEMP
+    temp_mc = FORCE_TEMP;
+    temp_ok = 1;
+#else
+    temp_mc = board_temp_milli(&temp_ok);
+#endif
+    sweat = temp_ok && temp_mc >= 45000;
+    hot = temp_ok && temp_mc >= 65000;
+
+    // 自分の担当エリア（左側）の背景を塗り直す
+    fill_gradient_region(0, 0, 1280, 1080, pal->bg_top, pal->bg_bottom);
+
+    // 星空のような点々
+    for (i = 0; i < 110; i++) {
+        int x = (int)rng_range(&rng, 1240);
+        int y = (int)rng_range(&rng, 760);
+        int r = 1 + (int)rng_range(&rng, 2);
+        fill_circle(x, y, r, STAR);
+    }
+
+    // 顔の大きさは種で決まる
+    R = 170 + (int)rng_range(&rng, 70);
+    draw_face(&rng, cx, cy, R, pal, tick, sweat, hot, 5, 2);
 
     // OS名
-    draw_centered(770, saved_name, WHITE, 13);
+    draw_centered_at(cx, 780, saved_name, WHITE, 13);
 
     // 種（＝ボードの番号）を16進数で表示する。「この顔のDNA」の表示。
     seed_line[0] = 'S';
@@ -439,8 +569,26 @@ static void render(unsigned long tick)
     for (i = 0; i < 16; i++)
         seed_line[5 + i] = hexd[(saved_seed >> (60 - i * 4)) & 0xF];
     seed_line[21] = '\0';
-    draw_centered(910, seed_line, GRAY, 3);
-    draw_centered(962, "GENERATIVE BOOT ART - ONE OF ONE", pal->acc[2], 3);
+    draw_centered_at(cx, 915, seed_line, GRAY, 3);
+    draw_centered_at(cx, 965, "GENERATIVE BOOT ART - ONE OF ONE", pal->acc[2], 3);
+
+    // CPU の温度（読めたときだけ、画面下に小さく出す）
+    if (temp_ok) {
+        char tline[12];
+        unsigned int deg = temp_mc / 1000;
+        unsigned int frac = (temp_mc % 1000) / 100;
+        tline[0] = 'C';
+        tline[1] = 'P';
+        tline[2] = 'U';
+        tline[3] = ' ';
+        tline[4] = deg >= 10 ? (char)('0' + deg / 10) : ' ';
+        tline[5] = (char)('0' + deg % 10);
+        tline[6] = '.';
+        tline[7] = (char)('0' + frac);
+        tline[8] = 'C';
+        tline[9] = '\0';
+        draw_centered_at(cx, 1012, tline, pal->acc[3], 2);
+    }
 
     // 左下にティック数（タイマが生きている証拠）
     tick_line[0] = 'T';
@@ -456,8 +604,44 @@ static void render(unsigned long tick)
     tick_line[10] = '\0';
     draw_string(24, 1024, tick_line, GRAY, 2);
 
-    // 描いたものを画面へ
-    flush();
+    // 自分の担当エリアだけ画面へ
+    flush_region(0, 0, 1280, 1080);
+}
+
+// コア1〜3 のフレーム：画面右側の自分の段に、小さい顔を描く。
+// 種にコア番号を混ぜるので、コアごとに違う顔になる。
+void display_mini_frame(int core, unsigned long tick)
+{
+    const unsigned int GRAY = 0x008899AA;
+    const struct palette *pal;
+    struct rng rng;
+    int y0 = (core - 1) * 360;
+    int i, R;
+    char label[8];
+
+    rng.s = (saved_seed ^ (0x9E3779B97F4A7C15UL * (unsigned long)core)) | 1;
+    for (i = 0; i < 8; i++)
+        rng_next(&rng);
+
+    pal = &palettes[rng_range(&rng, 4)];
+
+    // 自分の段の背景を塗り直す
+    fill_gradient_region(1280, y0, 1920, y0 + 360, pal->bg_top, pal->bg_bottom);
+
+    R = 85 + (int)rng_range(&rng, 20);
+    draw_face(&rng, 1600, y0 + 180, R, pal, tick, 0, 0, 3, 3);
+
+    // コア番号のラベル
+    label[0] = 'C';
+    label[1] = 'O';
+    label[2] = 'R';
+    label[3] = 'E';
+    label[4] = ' ';
+    label[5] = (char)('0' + core);
+    label[6] = '\0';
+    draw_string(1300, y0 + 14, label, GRAY, 2);
+
+    flush_region(1280, y0, 1920, y0 + 360);
 }
 
 // 初期化＋最初のフレーム
@@ -467,12 +651,72 @@ int display_init(const char *os_name, unsigned long seed)
         return 0;
     saved_name = os_name;
     saved_seed = seed;
-    render(0);
+    fb_ready = 1;
+
+    // まず全体を地の色で塗って画面に出す（右側はコア達が後で描く）
+    fill_gradient(0x00050810, 0x000A1420);
+    flush();
+
+    render_main(0);
     return 1;
 }
 
-// tick に応じたフレームを描く
+// tick に応じたフレームを描く（コア0用）
 void display_frame(unsigned long tick)
 {
-    render(tick);
+    render_main(tick);
+}
+
+// ---- クラッシュ画面（自作パニック画面） ----
+// 例外で落ちたときに、原因の手がかり（ELR/ESR/FAR）と一緒に
+// 「落ちた顔」を出す。無言で止まるより、ずっとマシな死に方。
+void display_panic(unsigned long elr, unsigned long esr, unsigned long far)
+{
+    const unsigned int WHITE = 0x00FFFFFF;
+    const unsigned int RED = 0x00FF6666;
+    const unsigned int GRAY = 0x00AAAAAA;
+    const char hexd[] = "0123456789ABCDEF";
+    char line[24];
+    int i, cx = 960, cy = 360;
+
+    if (!fb_ready)
+        return;
+
+    // 暗い赤の背景
+    fill_gradient(0x00180000, 0x003D0000);
+
+    // 顔の輪郭
+    draw_arc(cx, cy, 170, 14, 0, 359, RED);
+
+    // ×× の目（直線2本ずつ）
+    draw_line(cx - 87, cy - 52, cx - 43, cy - 8, 5, WHITE);
+    draw_line(cx - 87, cy - 8, cx - 43, cy - 52, 5, WHITE);
+    draw_line(cx + 43, cy - 52, cx + 87, cy - 8, 5, WHITE);
+    draw_line(cx + 43, cy - 8, cx + 87, cy - 52, 5, WHITE);
+
+    // 口は真一文字（困った顔）
+    fill_rect(cx - 60, cy + 95, 120, 9, WHITE);
+
+    draw_centered(620, "PANIC", RED, 12);
+    draw_centered(770, "TANA-OS HIT AN EXCEPTION", WHITE, 3);
+
+    // 例外の情報（どこで・なぜ落ちたかの手がかり）
+    {
+        const char *labels[3] = { "ELR ", "ESR ", "FAR " };
+        unsigned long vals[3];
+        int k;
+        vals[0] = elr;
+        vals[1] = esr;
+        vals[2] = far;
+        for (k = 0; k < 3; k++) {
+            for (i = 0; i < 4; i++)
+                line[i] = labels[k][i];
+            for (i = 0; i < 16; i++)
+                line[4 + i] = hexd[(vals[k] >> (60 - i * 4)) & 0xF];
+            line[20] = '\0';
+            draw_centered(850 + k * 45, line, GRAY, 2);
+        }
+    }
+
+    flush();
 }

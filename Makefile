@@ -7,6 +7,14 @@ CFLAGS  := -ffreestanding -nostdlib -O2 -Wall -Wextra -mgeneral-regs-only
 ifdef SEED
 CFLAGS  += -DFORCE_SEED=$(SEED)
 endif
+# テスト用：make PANIC_TEST=1 で、起動3秒後にわざと例外を起こす
+ifdef PANIC_TEST
+CFLAGS  += -DPANIC_TEST
+endif
+# テスト用：make TEMP=66000 で、CPU温度を66.0°Cに固定する（ミリ°C指定）
+ifdef TEMP
+CFLAGS  += -DFORCE_TEMP=$(TEMP)
+endif
 
 OBJS := build/boot.o build/kernel.o build/display.o build/timer.o
 

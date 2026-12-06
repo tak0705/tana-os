@@ -4,9 +4,20 @@
 // 取得できなければ 0 を返す。
 unsigned long board_serial(void);
 
+// CPU の温度をミリ°C（1000分の1°C）で返す。
+// 読めたら *ok に 1、読めなければ 0 を入れる。
+unsigned int board_temp_milli(int *ok);
+
 // HDMI フレームバッファを初期化し、起動アートの最初のフレームを描く。
 // 戻り値：成功 1 / 失敗 0。
 int display_init(const char *os_name, unsigned long seed);
 
 // tick（100ミリ秒単位の経過）に応じたアニメーション画面を描く。
 void display_frame(unsigned long tick);
+
+// コア1〜3 用：画面右側の自分の段に、そのコアの顔を描く。
+void display_mini_frame(int core, unsigned long tick);
+
+// 例外で落ちたときに呼ばれるクラッシュ画面。
+// フレームバッファの準備ができていなければ何もしない。
+void display_panic(unsigned long elr, unsigned long esr, unsigned long far);
