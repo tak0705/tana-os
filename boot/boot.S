@@ -110,9 +110,9 @@ vectors:
     .align 7
     b       panic_entry         // EL1h エラー
     .align 7
-    b       panic_entry         // 下位レベル（AArch64）同期例外
+    b       svc_entry           // 下位レベル（AArch64）同期例外 ← システムコールはここ
     .align 7
-    b       panic_entry         // 下位レベル IRQ
+    b       irq_entry           // 下位レベル IRQ（EL0 実行中のタイマ割り込み）
     .align 7
     b       panic_entry         // 下位レベル FIQ
     .align 7
@@ -151,7 +151,10 @@ panic_entry:
     .section ".text"
     .global irq_entry
 irq_entry:
-    sub     sp, sp, #256
+    // フレームは 272 バイト：x0〜x30（〜240）に加えて、
+    // 248 に ELR（割り込みで中断した場所）、256 に SPSR（状態）を退避する。
+    // タスク切り替えのときは、このフレームごと差し替える。
+    sub     sp, sp, #272
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
     stp     x4, x5, [sp, #32]
@@ -168,9 +171,19 @@ irq_entry:
     stp     x26, x27, [sp, #208]
     stp     x28, x29, [sp, #224]
     str     x30, [sp, #240]
+    mrs     x0, elr_el1
+    str     x0, [sp, #248]
+    mrs     x0, spsr_el1
+    str     x0, [sp, #256]
 
-    bl      irq_handler_c       // C側の処理（timer.c）
+    mov     x0, sp              // 今のフレームの位置を渡す
+    bl      irq_handler_c       // 戻り値 = 復帰に使うフレームの位置
+    mov     sp, x0              // タスクが切り替われば別のフレームになる
 
+    ldr     x0, [sp, #248]
+    msr     elr_el1, x0
+    ldr     x0, [sp, #256]
+    msr     spsr_el1, x0
     ldr     x30, [sp, #240]
     ldp     x28, x29, [sp, #224]
     ldp     x26, x27, [sp, #208]
@@ -187,8 +200,8 @@ irq_entry:
     ldp     x4, x5, [sp, #32]
     ldp     x2, x3, [sp, #16]
     ldp     x0, x1, [sp, #0]
-    add     sp, sp, #256
-    eret                        // 割り込み前の場所に戻る
+    add     sp, sp, #272
+    eret                        // 割り込み前の場所（か別のタスク）に戻る
 
 // ============================================================
 // secondary_entry ― コア1〜3 の入口
@@ -229,3 +242,150 @@ sec_el1:
     mov     x0, x19             // 第1引数 = コア番号
     bl      secondary_main      // C側の本体（kernel.c）
     b       halt
+
+// ============================================================
+// svc_entry ― システムコール（SVC）の入口
+// EL0 のプログラムが SVC 命令を打つと、ここに飛んでくる。
+// レジスタを全部退避して C の svc_dispatch() に渡す。
+// 戻り値が 0 ならユーザーへ復帰、1 なら「終了」として
+// enter_user が保存しておいたカーネルの状態に戻る。
+// SVC でない同期例外（プログラムの事故など）は今まで通り panic へ。
+// ============================================================
+
+    .section ".text"
+    .global svc_entry
+svc_entry:
+    sub     sp, sp, #256
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x19, [sp, #144]
+    stp     x20, x21, [sp, #160]
+    stp     x22, x23, [sp, #176]
+    stp     x24, x25, [sp, #192]
+    stp     x26, x27, [sp, #208]
+    stp     x28, x29, [sp, #224]
+    str     x30, [sp, #240]
+
+    // 例外の理由（ESR の EC）が SVC（0x15）でなければ panic へ
+    mrs     x0, esr_el1
+    lsr     x0, x0, #26
+    cmp     x0, #0x15
+    b.ne    panic_entry
+
+    mov     x0, sp              // 第1引数 = 退避したレジスタ一式
+    bl      svc_dispatch
+    cmp     w0, #1
+    b.eq    svc_exit
+
+    // ユーザーへ復帰（退避したレジスタを全部戻して eret）
+    ldr     x30, [sp, #240]
+    ldp     x28, x29, [sp, #224]
+    ldp     x26, x27, [sp, #208]
+    ldp     x24, x25, [sp, #192]
+    ldp     x22, x23, [sp, #176]
+    ldp     x20, x21, [sp, #160]
+    ldp     x18, x19, [sp, #144]
+    ldp     x16, x17, [sp, #128]
+    ldp     x14, x15, [sp, #112]
+    ldp     x12, x13, [sp, #96]
+    ldp     x10, x11, [sp, #80]
+    ldp     x8, x9, [sp, #64]
+    ldp     x6, x7, [sp, #48]
+    ldp     x4, x5, [sp, #32]
+    ldp     x2, x3, [sp, #16]
+    ldp     x0, x1, [sp, #0]
+    add     sp, sp, #256
+    eret
+
+svc_exit:
+    // 終了：x0 枠の終了コードを拾い、enter_user の保存した
+    // カーネルのスタックとレジスタに戻して ret する
+    // （sp は ldr/str のデータ側に直接使えないので、レジスタ経由で渡す）
+    ldr     x0, [sp, #0]
+    ldr     x1, =user_return_sp
+    ldr     x1, [x1]
+    mov     sp, x1
+    // 割り込みマスクを、ユーザーへ降りる前の状態に戻す
+    // （例外突入時に自動でマスクされたまま ret すると、
+    // 　カーネルに戻ったあと割り込みが二度と来なくなる）
+    ldr     x1, =user_saved_daif
+    ldr     x1, [x1]
+    msr     daif, x1
+    ldp     x27, x28, [sp], #16
+    ldp     x25, x26, [sp], #16
+    ldp     x23, x24, [sp], #16
+    ldp     x21, x22, [sp], #16
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+// ============================================================
+// enter_user ― EL0（ユーザーモード）へ降りてプログラムを実行する
+// 第1引数 = 入口アドレス、第2引数 = ユーザーのスタックのてっぺん。
+// プログラムが終了システムコールを打つと、svc_exit 経由で
+// ここを呼んだ C 関数に「終了コード」を持って戻ってくる。
+// ============================================================
+
+    .section ".text"
+    .global enter_user
+enter_user:
+    // カーネル側のレジスタを退避（戻ってくるときに復元する）
+    stp     x29, x30, [sp, #-16]!
+    stp     x19, x20, [sp, #-16]!
+    stp     x21, x22, [sp, #-16]!
+    stp     x23, x24, [sp, #-16]!
+    stp     x25, x26, [sp, #-16]!
+    stp     x27, x28, [sp, #-16]!
+    // 戻り先のスタック位置を覚えておく（svc_exit が使う）
+    ldr     x2, =user_return_sp
+    mov     x3, sp
+    str     x3, [x2]
+    // 割り込みマスク（DAIF）も覚えておく。終了で戻るときは
+    // eret を使わないので、svc_exit がこれを書き戻す。
+    mrs     x3, daif
+    ldr     x2, =user_saved_daif
+    str     x3, [x2]
+    // EL0 用のスタックと、降りた先と、状態（EL0t）を設定
+    msr     sp_el0, x1
+    msr     elr_el1, x0
+    msr     spsr_el1, xzr
+    // ユーザーに見せるレジスタは全部ゼロにしてから渡す
+    mov     x0, xzr
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    mov     x5, xzr
+    mov     x6, xzr
+    mov     x7, xzr
+    mov     x8, xzr
+    mov     x9, xzr
+    mov     x10, xzr
+    mov     x11, xzr
+    mov     x12, xzr
+    mov     x13, xzr
+    mov     x14, xzr
+    mov     x15, xzr
+    mov     x16, xzr
+    mov     x17, xzr
+    mov     x18, xzr
+    mov     x19, xzr
+    mov     x20, xzr
+    mov     x21, xzr
+    mov     x22, xzr
+    mov     x23, xzr
+    mov     x24, xzr
+    mov     x25, xzr
+    mov     x26, xzr
+    mov     x27, xzr
+    mov     x28, xzr
+    mov     x29, xzr
+    mov     x30, xzr
+    eret                        // EL0 へ降りる

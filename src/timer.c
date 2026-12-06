@@ -62,8 +62,8 @@ unsigned long timer_ticks(void)
     return ticks;
 }
 
-// 割り込みハンドラ本体（boot.S の irq_entry から呼ばれる）
-void irq_handler_c(void)
+// 割り込みハンドラ本体（sched.c の irq_handler_c から呼ばれる）
+void timer_irq_handler(void)
 {
     // タイマからの割り込みか確認する
     if (*CORE0_IRQ_SOURCE & CNTP_IRQ_BIT) {

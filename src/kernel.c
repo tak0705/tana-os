@@ -14,11 +14,13 @@
 #include "display.h"
 #include "timer.h"
 #include "heap.h"
-
-// UART0（シリアル通信の機械）のレジスタのアドレス。
-// このアドレスに文字を書くと、1文字ずつ外へ送信される。
-#define UART0_DR ((volatile unsigned int *)0x3F201000)
-#define UART0_FR ((volatile unsigned int *)0x3F201018)
+#include "mmu.h"
+#include "sd.h"
+#include "fat.h"
+#include "uart.h"
+#include "exec.h"
+#include "sched.h"
+#include "pwm.h"
 
 // OS の名前。名前を変えたければ、この1行だけ変えればいい。
 #define OS_NAME "tana-OS"
@@ -32,62 +34,8 @@ static volatile int core_online[4];
 // 起動アートの種（シェルの seed コマンドでも使う）
 static unsigned long g_seed;
 
-// 1文字送る
-static void uart_putc(char c)
-{
-    while (*UART0_FR & (1 << 5)) {
-    }
-    *UART0_DR = (unsigned int)c;
-}
-
-// 文字列を送る
-static void uart_puts(const char *s)
-{
-    while (*s) {
-        if (*s == '\n')
-            uart_putc('\r');
-        uart_putc(*s++);
-    }
-}
-
-// 受信 FIFO にデータが来ているか（FR の RXFE ビットが 0 = データあり）
-static int uart_rx_ready(void)
-{
-    return (*UART0_FR & (1 << 4)) == 0;
-}
-
-// 受信した1文字を取り出す（uart_rx_ready が真のときだけ呼ぶ）
-static char uart_rx_char(void)
-{
-    return (char)(*UART0_DR & 0xFF);
-}
-
-// 64ビットの数を16進数で送る（ログ用）
-static void uart_puthex(unsigned long v)
-{
-    const char hexd[] = "0123456789ABCDEF";
-    int i;
-    uart_puts("0x");
-    for (i = 15; i >= 0; i--)
-        uart_putc(hexd[(v >> (i * 4)) & 0xF]);
-}
-
-// 数を10進数で送る（ログ用）
-static void uart_putdec(unsigned long v)
-{
-    char buf[20];
-    int n = 0;
-    if (v == 0) {
-        uart_putc('0');
-        return;
-    }
-    while (v > 0) {
-        buf[n++] = (char)('0' + (v % 10));
-        v /= 10;
-    }
-    while (n > 0)
-        uart_putc(buf[--n]);
-}
+// 起動回数（SD カードの BOOTCNT.TXT に保存される）
+static unsigned long g_boot_count;
 
 // 例外で落ちたときに boot.S の panic_entry から呼ばれる。
 // 原因の手がかりをシリアルに出し、クラッシュ画面を描いて止まる。
@@ -110,6 +58,23 @@ void panic_c(unsigned long elr, unsigned long esr, unsigned long far)
 // ---- 簡易シェル（シリアル入力） ----
 // 打った文字を1行ためて、Enter でコマンドとして実行する。
 
+// スケジューラの実演用タスク：ただ数を数え続けるだけ。
+// 自分から CPU を手放すことは一切しないので、これが進むのは
+// タイマ割り込みによる強制切り替え（プリエンプション）のおかげ。
+static volatile unsigned long counter_a, counter_b;
+
+static void task_counter_a(void)
+{
+    for (;;)
+        counter_a++;
+}
+
+static void task_counter_b(void)
+{
+    for (;;)
+        counter_b++;
+}
+
 static int str_eq(const char *a, const char *b)
 {
     while (*a && *a == *b) {
@@ -117,6 +82,16 @@ static int str_eq(const char *a, const char *b)
         b++;
     }
     return *a == *b;
+}
+
+// a が prefix で始まっているか
+static int str_starts(const char *a, const char *prefix)
+{
+    while (*prefix) {
+        if (*a++ != *prefix++)
+            return 0;
+    }
+    return 1;
 }
 
 // 1行分のコマンドを実行する
@@ -143,6 +118,12 @@ static void shell_exec(const char *line)
         uart_puts("  cores  - show online cores\n");
         uart_puts("  mem    - show heap usage\n");
         uart_puts("  memtest - test the allocator\n");
+        uart_puts("  ls     - list files on the SD card\n");
+        uart_puts("  cat X  - show file X from the SD card\n");
+        uart_puts("  run X  - run ELF program X from the SD card\n");
+        uart_puts("  tasks  - show scheduler state\n");
+        uart_puts("  irq    - show uart interrupt count\n");
+        uart_puts("  boots  - show the boot count (saved on the SD card)\n");
         uart_puts("  panic  - trigger the panic screen\n");
         uart_puts("  clear  - clear the terminal\n");
     } else if (str_eq(line, "seed")) {
@@ -186,6 +167,114 @@ static void shell_exec(const char *line)
         uart_puts(" KB\n");
     } else if (str_eq(line, "memtest")) {
         uart_puts(heap_memtest() ? "memtest: OK\n" : "memtest: FAIL\n");
+    } else if (str_eq(line, "ls")) {
+        char nm[16];
+        unsigned long sz;
+        unsigned int cl;
+        int i, any = 0;
+        for (i = 0; fat_dir_entry(i, nm, &sz, &cl); i++) {
+            uart_puts(nm);
+            uart_puts("  ");
+            uart_putdec(sz);
+            uart_puts(" bytes\n");
+            any = 1;
+        }
+        if (!any)
+            uart_puts("(no files)\n");
+    } else if (str_starts(line, "cat ")) {
+        static unsigned char fbuf[8192];
+        long n = fat_load(line + 4, fbuf, sizeof(fbuf) - 1);
+        if (n < 0) {
+            uart_puts("cat: cannot read ");
+            uart_puts(line + 4);
+            uart_putc('\n');
+        } else {
+            long i;
+            fbuf[n] = 0;
+            for (i = 0; i < n; i++)
+                uart_putc((char)fbuf[i]);
+            if (n == 0 || fbuf[n - 1] != '\n')
+                uart_putc('\n');
+        }
+    } else if (str_eq(line, "tasks")) {
+        int i;
+        uart_puts("current task: ");
+        uart_putdec((unsigned long)sched_current());
+        uart_puts("\nswitches: ");
+        uart_putdec(sched_switches());
+        uart_putc('\n');
+        for (i = 0; i < sched_task_count(); i++) {
+            uart_puts("  task ");
+            uart_putdec((unsigned long)i);
+            uart_puts(": ");
+            uart_puts(sched_task_name(i));
+            uart_putc('\n');
+        }
+        uart_puts("counter-a: ");
+        uart_putdec(counter_a);
+        uart_puts("\ncounter-b: ");
+        uart_putdec(counter_b);
+        uart_putc('\n');
+    } else if (str_eq(line, "irq")) {
+        uart_puts("uart interrupts: ");
+        uart_putdec(uart_irq_count());
+        uart_putc('\n');
+    } else if (str_eq(line, "boots")) {
+        uart_puts("boot count: ");
+        uart_putdec(g_boot_count);
+        uart_putc('\n');
+    } else if (str_starts(line, "run ")) {
+        // SD から ELF を読み込んで、EL0 で実行する
+        static unsigned char elfbuf[256 * 1024];
+        long n = fat_load(line + 4, elfbuf, sizeof(elfbuf));
+        if (n < 0) {
+            uart_puts("run: cannot load ");
+            uart_puts(line + 4);
+            uart_putc('\n');
+        } else {
+            long rc = exec_run(elfbuf, (unsigned long)n);
+            if (rc < 0)
+                uart_puts("run: bad ELF file\n");
+            else {
+                uart_puts("[program exited: ");
+                uart_putdec((unsigned long)rc);
+                uart_puts("]\n");
+            }
+        }
+    } else if (str_starts(line, "peek ")) {
+        // デバッグ用：SD のブロックの先頭を16進数で出す
+        static unsigned char pb[512];
+        unsigned int lba = 0;
+        const char *p = line + 5;
+        while (*p >= '0' && *p <= '9')
+            lba = lba * 10 + (unsigned int)(*p++ - '0');
+        if (!sd_read_block(lba, pb)) {
+            extern int sd_dbg_stage;
+            extern unsigned int sd_dbg_int, sd_dbg_status;
+            uart_puts("peek: read failed, stage ");
+            uart_putdec((unsigned long)sd_dbg_stage);
+            uart_puts(" int ");
+            uart_puthex(sd_dbg_int);
+            uart_puts(" status ");
+            uart_puthex(sd_dbg_status);
+            uart_putc('\n');
+        } else {
+            int i;
+            for (i = 0; i < 64; i++) {
+                if (i % 16 == 0 && i)
+                    uart_putc('\n');
+                uart_putc("0123456789ABCDEF"[pb[i] >> 4]);
+                uart_putc("0123456789ABCDEF"[pb[i] & 15]);
+                uart_putc(' ');
+            }
+            uart_puts("\nsig: ");
+            uart_putc("0123456789ABCDEF"[pb[510] >> 4]);
+            uart_putc("0123456789ABCDEF"[pb[510] & 15]);
+            uart_putc(' ');
+            uart_putc("0123456789ABCDEF"[pb[511] >> 4]);
+            uart_putc("0123456789ABCDEF"[pb[511] & 15]);
+            uart_putc('\n');
+        }
     } else if (str_eq(line, "panic")) {
         uart_puts("ok, panicking on purpose...\n");
         __asm__ volatile("brk #0");
@@ -239,7 +328,17 @@ void kernel_main(void)
 {    unsigned long serial, seed;
     unsigned long last;
 
+    uart_init();   // 受信割り込みの準備（最初の出力より前に）
     uart_puts(OS_NAME " booting on AArch64...\n");
+
+    // 仮想メモリを ON にする（この後は全部ページテーブル経由のアクセス）
+    mmu_init();
+    uart_puts("mmu: ON\n");
+#ifdef MMU_TEST
+    // テスト用：テーブルに無いアドレスを触って、例外になるか確かめる
+    *(volatile unsigned long *)0x8000000000UL = 1;
+    uart_puts("mmu: TEST FAILED (no fault!)\n");
+#endif
 
     // このボードだけの番号を読む。これが起動アートの「種」になる。
     serial = board_serial();
@@ -290,6 +389,11 @@ void kernel_main(void)
     timer_init();
     uart_puts("timer: OK\n");
 
+    // 起動ジングル（種から作る3音）。QEMU では鳴らない（実機のみ）。
+    pwm_init();
+    pwm_jingle(g_seed);
+    uart_puts("pwm: jingle played (real hardware only)\n");
+
     // 寝ているコア1〜3を起こす。
     // スピンテーブルは 0xD8 から8バイトずつ並んでいて、
     // 0xD8=コア0、0xE0=コア1、0xE8=コア2、0xF0=コア3 の行き先入れ。
@@ -317,6 +421,61 @@ void kernel_main(void)
     // メモリ管理の初期化（kmalloc が使えるようになる）
     heap_init();
     uart_puts("heap: OK\n");
+
+    // スケジューラ：数えるだけのタスクを2つ作って切り替え開始。
+    // 本体（この流れ）はタスク0「shell」として動き続ける。
+    sched_init();
+    sched_create(task_counter_a, "counter-a");
+    sched_create(task_counter_b, "counter-b");
+    sched_start();
+    uart_puts("sched: OK\n");
+
+    // SDカードとファイルシステムの初期化
+    if (sd_init()) {
+        uart_puts("sd: OK\n");
+        if (fat_init()) {
+            uart_puts("fat: OK\n");
+            // 起動回数を読み、+1 して書き戻す。
+            // 電源を切っても残る、この個体の最初の「記憶」。
+            {
+                static unsigned char bcbuf[32];
+                static char bcstr[16];
+                long n = fat_load("BOOTCNT.TXT", bcbuf, sizeof(bcbuf) - 1);
+                unsigned long v = 0;
+                int len = 0;
+                if (n > 0) {
+                    long i;
+                    for (i = 0; i < n && bcbuf[i] >= '0' && bcbuf[i] <= '9'; i++)
+                        v = v * 10 + (unsigned long)(bcbuf[i] - '0');
+                }
+                g_boot_count = v + 1;
+                {
+                    char rev[16];
+                    int rn = 0;
+                    unsigned long x = g_boot_count;
+                    if (x == 0)
+                        rev[rn++] = '0';
+                    while (x > 0) {
+                        rev[rn++] = (char)('0' + x % 10);
+                        x /= 10;
+                    }
+                    while (rn > 0)
+                        bcstr[len++] = rev[--rn];
+                    bcstr[len++] = '\n';
+                }
+                fat_write_file("BOOTCNT.TXT",
+                               (const unsigned char *)bcstr,
+                               (unsigned long)len);
+                uart_puts("boot count: ");
+                uart_putdec(g_boot_count);
+                uart_putc('\n');
+            }
+        } else {
+            uart_puts("fat: FAILED\n");
+        }
+    } else {
+        uart_puts("sd: FAILED\n");
+    }
 
     // シェルのプロンプトを出して、入力待ちに入る
     uart_puts("tana> ");
