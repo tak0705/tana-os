@@ -16,14 +16,17 @@ ifdef TEMP
 CFLAGS  += -DFORCE_TEMP=$(TEMP)
 endif
 
-OBJS := build/boot.o build/kernel.o build/display.o build/timer.o
+OBJS := build/boot.o build/kernel.o build/display.o build/timer.o build/heap.o
 
 all: build/kernel8.img
 
 build/boot.o: boot/boot.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/kernel.o: src/kernel.c src/display.h src/timer.h
+build/kernel.o: src/kernel.c src/display.h src/timer.h src/heap.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/heap.o: src/heap.c src/heap.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/timer.o: src/timer.c src/timer.h

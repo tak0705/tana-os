@@ -17,4 +17,8 @@ SECTIONS
         *(COMMON)
         __bss_end = .;
     }
+
+    /* ヒープ（kmalloc 用の領域）は BSS の直後から始まる */
+    . = ALIGN(0x1000);
+    __heap_start = .;
 }

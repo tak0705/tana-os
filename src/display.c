@@ -444,6 +444,18 @@ static const char *saved_name;
 static unsigned long saved_seed;
 static int fb_ready;   // フレームバッファの準備ができたか（panic 用）
 
+// シェルで打たれたコマンド（画面の隅に出す）
+static char shell_line[48];
+
+// kernel.c のシェルから呼ばれる：表示するコマンド文字列を受け取る
+void display_set_shell_line(const char *s)
+{
+    int i;
+    for (i = 0; s[i] && i < 47; i++)
+        shell_line[i] = s[i];
+    shell_line[i] = '\0';
+}
+
 // 顔を1つ描く（本体の顔にも、コアごとの小さい顔にも使う共通部品）。
 // dots_base は衛星ドットの数の下限、dot_speed は回る速さ。
 static void draw_face(struct rng *rng, int cx, int cy, int R,
@@ -603,6 +615,10 @@ static void render_main(unsigned long tick)
     }
     tick_line[10] = '\0';
     draw_string(24, 1024, tick_line, GRAY, 2);
+
+    // シェルで打たれた最新のコマンドを、ティックの上に小さく出す
+    if (shell_line[0])
+        draw_string(24, 988, shell_line, pal->acc[3], 2);
 
     // 自分の担当エリアだけ画面へ
     flush_region(0, 0, 1280, 1080);

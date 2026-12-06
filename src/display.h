@@ -18,6 +18,9 @@ void display_frame(unsigned long tick);
 // コア1〜3 用：画面右側の自分の段に、そのコアの顔を描く。
 void display_mini_frame(int core, unsigned long tick);
 
+// シェルで打ったコマンドを画面の隅に表示する（"> help" の形で渡す）。
+void display_set_shell_line(const char *s);
+
 // 例外で落ちたときに呼ばれるクラッシュ画面。
 // フレームバッファの準備ができていなければ何もしない。
 void display_panic(unsigned long elr, unsigned long esr, unsigned long far);
