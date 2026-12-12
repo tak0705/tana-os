@@ -26,6 +26,11 @@ void display_mini_frame(int core, unsigned long tick);
 // シェルで打ったコマンドを画面の隅に表示する（"> help" の形で渡す）。
 void display_set_shell_line(const char *s);
 
+// next21: 画面シェル。UARTへ出る文字をそのまま画面左上の
+// コンソールにも流す（プロンプト・入力エコー・コマンド出力）。
+// フレームバッファ確保前でもバッファに溜め、描画時に表示する。
+void display_console_putc(char c);
+
 // 例外で落ちたときに呼ばれるクラッシュ画面。
 // フレームバッファの準備ができていなければ何もしない。
 void display_panic(unsigned long elr, unsigned long esr, unsigned long far);

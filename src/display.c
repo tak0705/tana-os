@@ -504,6 +504,126 @@ void display_set_shell_line(const char *s)
     shell_line[i] = '\0';
 }
 
+// ---- next21: 画面シェル（コンソール） ----
+// UARTへ出る文字をすべてここにも流し、画面左上に
+// ターミナル風パネルとして描く。プロンプト・打った文字・
+// コマンドの出力がそのまま画面で見える（入力は当面UART経由、
+// USBキーボード対応は次段階）。
+#define CON_COLS 40
+#define CON_ROWS 16
+static char con_buf[CON_ROWS][CON_COLS + 1];
+static int con_row;          // 現在書いている行
+static int con_col;          // 現在の列
+static int con_esc;          // ESCシーケンス読み飛ばし中
+
+static void con_newline(void)
+{
+    int r, c;
+    con_col = 0;
+    if (con_row < CON_ROWS - 1) {
+        con_row++;
+        return;
+    }
+    // 最下行：全体を1行上にずらす（スクロール）
+    for (r = 0; r < CON_ROWS - 1; r++)
+        for (c = 0; c <= CON_COLS; c++)
+            con_buf[r][c] = con_buf[r + 1][c];
+    for (c = 0; c <= CON_COLS; c++)
+        con_buf[CON_ROWS - 1][c] = '\0';
+}
+
+static void con_clear(void)
+{
+    int r, c;
+    for (r = 0; r < CON_ROWS; r++)
+        for (c = 0; c <= CON_COLS; c++)
+            con_buf[r][c] = '\0';
+    con_row = 0;
+    con_col = 0;
+}
+
+void display_console_putc(char c)
+{
+    if (con_esc) {
+        // ESC [ ... の最後の英字まで読み飛ばす。J なら画面クリア。
+        if (c >= '@' && c <= '~') {
+            if (c == 'J')
+                con_clear();
+            con_esc = 0;
+        }
+        return;
+    }
+    if (c == 0x1B) {            // ESC
+        con_esc = 1;
+        return;
+    }
+    if (c == '\n') {
+        con_newline();
+        return;
+    }
+    if (c == '\r') {
+        con_col = 0;
+        return;
+    }
+    if (c == '\b' || c == 0x7F) {
+        if (con_col > 0) {
+            con_col--;
+            con_buf[con_row][con_col] = '\0';
+        }
+        return;
+    }
+    if (c == '\t')
+        c = ' ';
+    if (c < ' ' || c >= 0x7F)
+        return;
+    if (con_col >= CON_COLS)
+        con_newline();
+    con_buf[con_row][con_col++] = c;
+    con_buf[con_row][con_col] = '\0';
+}
+
+// コンソールパネルを描く（render_main の最後、flush の直前）
+static void draw_console(unsigned long tick, unsigned int accent)
+{
+    const unsigned int PANEL = 0x000A1420;   // 濃い紺
+    const unsigned int TEXT = 0x00E6FCF5;    // 白に近い緑
+    int W = (int)fb_w, H = (int)fb_h;
+    int scale = H >= 650 ? 2 : 1;
+    int char_w = 9 * scale, line_h = 10 * scale;
+    int pad = 12 * scale;
+    int pw = CON_COLS * char_w + pad * 2;
+    int ph = CON_ROWS * line_h + pad * 2;
+    int px = 24, py = 24;
+    int r;
+
+    if (pw > W - 48)
+        pw = W - 48;
+    if (ph > H - 48)
+        ph = H - 48;
+
+    // パネル本体と枠
+    fill_rect(px, py, pw, ph, PANEL);
+    fill_rect(px, py, pw, 2, accent);
+    fill_rect(px, py + ph - 2, pw, 2, accent);
+    fill_rect(px, py, 2, ph, accent);
+    fill_rect(px + pw - 2, py, 2, ph, accent);
+
+    for (r = 0; r < CON_ROWS; r++) {
+        if (con_buf[r][0])
+            draw_string(px + pad, py + pad + r * line_h,
+                        con_buf[r], TEXT, scale);
+    }
+
+    // カーソル：現在の入力位置で点滅（0.5秒周期）
+    if ((tick % 10) < 5) {
+        int cxp = px + pad + con_col * char_w;
+        int cyp = py + pad + con_row * line_h;
+        if (cxp + char_w - scale < px + pw - pad)
+            fill_rect(cxp, cyp + 8 * scale, char_w - scale, 2 * scale,
+                      accent);
+    }
+}
+
 // 顔を1つ描く（本体の顔にも、コアごとの小さい顔にも使う共通部品）。
 // dots_base は衛星ドットの数の下限、dot_speed は回る速さ。
 static void draw_face(struct rng *rng, int cx, int cy, int R,
@@ -672,9 +792,9 @@ static void render_main(unsigned long tick)
     tick_line[10] = '\0';
     draw_string(24, H * 1024 / 1080, tick_line, GRAY, 2);
 
-    // シェルで打たれた最新のコマンドを、ティックの上に小さく出す
-    if (shell_line[0])
-        draw_string(24, H * 988 / 1080, shell_line, pal->acc[3], 2);
+    // next21: 画面シェル（左上パネルにプロンプトと出力を表示）
+    (void)shell_line;
+    draw_console(tick, pal->acc[0]);
 
     // 全画面を画面へ
     flush_region(0, 0, W, H);

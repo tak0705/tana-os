@@ -3,6 +3,7 @@
 
 #include "uart.h"
 #include "sync.h"
+#include "display.h"   // next21: 画面シェルにも同じ文字を流す
 
 #define UART0_DR ((volatile unsigned int *)0x3F201000)
 #define UART0_FR ((volatile unsigned int *)0x3F201018)
@@ -28,6 +29,8 @@ void uart_putc(char c)
     // MMIO読みで止まって見える。一度タイムアウトしたら以後は待たない。
     static int tx_dead;
     unsigned int n = 20000;
+    // next21: UART送信が死んでいても画面シェルには出す
+    display_console_putc(c);
     if (tx_dead)
         return;
     while ((*UART0_FR & (1 << 5)) && n > 0)
