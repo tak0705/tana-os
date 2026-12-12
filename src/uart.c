@@ -22,7 +22,19 @@ static spinlock_t uart_lock;
 // 1文字送る
 void uart_putc(char c)
 {
-    while (*UART0_FR & (1 << 5)) {
+    // 送信FIFO待ちは有限回数で打ち切る（実機でUART未初期化だと
+    // ここで永久に止まり、画面が虹色のままになるため）
+    // next17: TX FIFOが排出されない実機では、1文字ごとに100万回の
+    // MMIO読みで止まって見える。一度タイムアウトしたら以後は待たない。
+    static int tx_dead;
+    unsigned int n = 20000;
+    if (tx_dead)
+        return;
+    while ((*UART0_FR & (1 << 5)) && n > 0)
+        n--;
+    if (n == 0) {
+        tx_dead = 1;
+        return;
     }
     *UART0_DR = (unsigned int)c;
 }
@@ -56,10 +68,41 @@ static int hw_rx_ready(void)
     return (*UART0_FR & (1 << 4)) == 0;
 }
 
+#define GPFSEL1 ((volatile unsigned int *)0x3F200004)
+#define GPPUD ((volatile unsigned int *)0x3F200094)
+#define GPPUDCLK0 ((volatile unsigned int *)0x3F200098)
+#define UART0_IBRD ((volatile unsigned int *)0x3F201024)
+#define UART0_FBRD ((volatile unsigned int *)0x3F201028)
+#define UART0_ICR ((volatile unsigned int *)0x3F201044)
+
+static void uart_delay(unsigned int n)
+{
+    while (n-- > 0)
+        __asm__ volatile("nop");
+}
+
 void uart_init(void)
 {
-    // 設定の間だけ UART を止める
-    *UART0_CR &= ~1U;
+    // PL011 を最初から初期化する（ファームウェア任せにしない）。
+    // GPIO14/15 を ALT0（UART0）にし、プルアップ/ダウンを解除。
+    *UART0_CR = 0;
+    {
+        unsigned int v = *GPFSEL1;
+        v &= ~((7U << 12) | (7U << 15));
+        v |= (4U << 12) | (4U << 15);   // ALT0
+        *GPFSEL1 = v;
+    }
+    *GPPUD = 0;
+    uart_delay(150);
+    *GPPUDCLK0 = (1U << 14) | (1U << 15);
+    uart_delay(150);
+    *GPPUDCLK0 = 0;
+    *UART0_ICR = 0x7FF;
+    // ボーレート 115200（UARTクロック 3MHz 前提、enable_uart=1）
+    *UART0_IBRD = 1;
+    *UART0_FBRD = 40;
+    // 8bit・パリティなし・ストップ1・FIFO有効
+    *UART0_LCRH = (1U << 4) | (3U << 5);
     // 受信 FIFO の割り込みタイミングを一番敏感に（少し溜まったら知らせる）
     *UART0_IFLS &= ~(7U << 3);
     // FIFO を有効化（LCRH の FEN ビット）
@@ -67,10 +110,14 @@ void uart_init(void)
     // 割り込みの許可：受信（bit4）と受信タイムアウト（bit6）
     *UART0_IMSC = (1U << 4) | (1U << 6);
     // 溜まっていた文字は捨てて、割り込み係に UART を登録する
-    while (hw_rx_ready())
-        (void)*UART0_DR;
+    {
+        unsigned int drain = 1024;
+        while (hw_rx_ready() && drain-- > 0)
+            (void)*UART0_DR;
+    }
     *IRQ_ENABLE_2 = UART_IRQ_BIT;
-    *UART0_CR |= 1U;
+    // UARTEN + TXE + RXE（TXE が無いと送信FIFOが満杯で止まる）
+    *UART0_CR = (1U << 0) | (1U << 8) | (1U << 9);
     rx_head = rx_tail = 0;
     irq_count = 0;
 }
@@ -81,6 +128,10 @@ void uart_irq_handler(void)
     if (!(*IRQ_PENDING_2 & UART_IRQ_BIT))
         return;   // UART からの割り込みではない
     irq_count++;
+    // next13: 受信タイムアウト割り込みはDR読みだけでは消えない。
+    // ICRで明示的に消さないとIRQが再発火し続け、CPUが割り込みの
+    // 出入りだけで固まる（実機で空色停止の有力候補）。
+    *UART0_ICR = 0x7FF;
     while (hw_rx_ready()) {
         unsigned int next = (rx_head + 1) % RX_RING_SIZE;
         char c = (char)(*UART0_DR & 0xFF);

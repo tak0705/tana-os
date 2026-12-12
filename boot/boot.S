@@ -65,6 +65,20 @@ drop_el2:
     msr     sp_el1, x1
     mov     x0, #(1 << 31)      // HCR_EL2.RW: EL1 を AArch64 に
     msr     hcr_el2, x0
+    // EL1 から物理タイマを使えるようにし、オフセットをゼロに
+    mrs     x0, cnthctl_el2
+    orr     x0, x0, #3
+    msr     cnthctl_el2, x0
+    msr     cntvoff_el2, xzr
+    // コプロセッサ/FP-SIMD のトラップを解除
+    mov     x0, #0x33ff
+    msr     cptr_el2, x0
+    msr     hstr_el2, xzr
+    mov     x0, #(3 << 20)
+    msr     cpacr_el1, x0
+    // SCTLR_EL1 を既知の値に（MMU/キャッシュ/アライメント検査 OFF、RES1 ビットのみ）
+    ldr     x0, =0x30d00800
+    msr     sctlr_el1, x0
     mov     x0, #0x3c5          // SPSR_EL2: 割り込み全部マスク + EL1h
     msr     spsr_el2, x0
     adr     x0, at_el1
@@ -72,6 +86,21 @@ drop_el2:
     eret
 
 at_el1:
+    // 命令キャッシュを無効化し、カーネル+BSS のダーティラインを RAM へ書き戻す
+    // （実機ではファームウェアがキャッシュ ON で渡すため、古いラインの
+    // 　遅延書き戻しがページテーブル/mailbox 応答を上書きし得る）
+    ic      iallu
+    dsb     sy
+    isb
+    ldr     x0, =_start
+    ldr     x1, =__bss_end
+cache_loop:
+    dc      civac, x0
+    add     x0, x0, #64
+    cmp     x0, x1
+    b.lo    cache_loop
+    dsb     sy
+    isb
     // --- 割り込みベクタを登録する ---
     ldr     x0, =vectors
     msr     vbar_el1, x0

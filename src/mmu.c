@@ -20,6 +20,7 @@
 //   1番 = 通常メモリ（キャッシュなし。安全側に倒した設定）
 #define ATTR_DEVICE 0
 #define ATTR_NORMAL 1
+#define ATTR_NC 2
 
 // ブロック記述子の部品
 #define BLOCK_VALID (1UL << 0)        // 有効
@@ -34,6 +35,9 @@
     (DESC_NORMAL_KERNEL | BLOCK_AP_EL0)
 #define DESC_DEVICE \
     (BLOCK_VALID | BLOCK_AF | (ATTR_DEVICE << 2))
+// next19: GPU/FB領域(0x3C000000-)は非キャッシュ通常メモリ
+#define DESC_NC \
+    (BLOCK_VALID | BLOCK_AF | BLOCK_SH_INNER | (ATTR_NC << 2))
 
 // ページテーブル本体（4KB 境界にそろえる。BSS なので起動時にゼロ済み）
 static unsigned long l1_table[512] __attribute__((aligned(4096)));
@@ -52,6 +56,8 @@ void mmu_init(void)
         unsigned long desc;
         if (addr >= 0x3F000000UL)
             desc = DESC_DEVICE;              // 周辺機器の領域
+        else if (addr >= 0x3C000000UL)
+            desc = DESC_NC;                  // next19: GPU/FB領域
         else if (addr == USER_BASE)
             desc = DESC_NORMAL_USER;         // ユーザー用 RAM
         else
@@ -64,7 +70,7 @@ void mmu_init(void)
     l1_table[1] = 0x40000000UL | DESC_DEVICE;      // QA7 など
 
     // MAIR：属性の対応表（0番=デバイス、1番=通常）
-    __asm__ volatile("msr mair_el1, %0" :: "r"(0x44UL << 8 | 0x00UL));
+    __asm__ volatile("msr mair_el1, %0" :: "r"((0x44UL << 16) | (0xFFUL << 8) | 0x00UL) /* next19: 1=WB,2=NC */);
 
     // TCR：仮想アドレスは 39 ビット分使う（T0SZ=25）、粒は 4KB、
     // TTBR1 側は使わない（EPD1=1）
@@ -73,6 +79,15 @@ void mmu_init(void)
     // TTBR0：L1 テーブルの場所を教える
     __asm__ volatile("msr ttbr0_el1, %0" :: "r"((unsigned long)l1_table));
 
+    // ページテーブルを RAM へ書き戻してから有効化（実機キャッシュ対策）
+    {
+        unsigned long a;
+        for (a = (unsigned long)l2_table; a < (unsigned long)l2_table + 4096; a += 64)
+            __asm__ volatile("dc civac, %0" :: "r"(a));
+        for (a = (unsigned long)l1_table; a < (unsigned long)l1_table + 4096; a += 64)
+            __asm__ volatile("dc civac, %0" :: "r"(a));
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     // 古い変換キャッシュ（TLB）を捨てて、反映を待つ
     __asm__ volatile("tlbi vmalle1");
     __asm__ volatile("dsb ish");
@@ -80,8 +95,7 @@ void mmu_init(void)
 
     // SCTLR：M ビット（MMU 有効）と I ビット（命令キャッシュ）を立てる
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(v));
-    v |= (1UL << 0) | (1UL << 12);
-    v &= ~(1UL << 2);   // データキャッシュは属性側で無効化済み
+    v |= (1UL << 0) | (1UL << 12) | (1UL << 2); // next19: D-cache有効(RAMはWB、FBはNC)
     __asm__ volatile("msr sctlr_el1, %0" :: "r"(v));
     __asm__ volatile("isb");
 }

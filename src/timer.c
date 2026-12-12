@@ -45,7 +45,13 @@ void timer_init(void)
     // タイマの時計は 1秒間に何カウント進むかが機種で違うので、
     // まず周波数を読んで「100ミリ秒ぶん」を計算する。
     unsigned long freq = read_cntfrq();
+    // next15: 実機ファームウェアがCNTFRQ未設定(0)だとinterval=0で
+    // タイマIRQが即時再発火し続け、IRQ有効化直後に固まる。
+    if (freq == 0)
+        freq = 19200000UL;             // Pi3の標準値で代用
     interval = freq / 10;              // 100ミリ秒
+    if (interval == 0)
+        interval = 1920000UL;
 
     ticks = 0;
     write_cntp_tval(interval);         // 最初のタイマを仕掛ける
@@ -53,8 +59,10 @@ void timer_init(void)
 
     *CORE0_TIMER_IRQCNTL = CNTP_IRQ_BIT;   // QA7 でタイマ割り込みを通す
 
-    // CPU 本体の「IRQ を受け付ける」スイッチを入れる
-    __asm__ volatile("msr daifclr, #2");
+    // next15: IRQ有効化はここではしない。旧版はtimer_init直後に
+    // daifclrしており、保留中IRQ(UART受信タイムアウト等)や
+    // interval=0のタイマIRQ嵐でseg9到達前に固まる疑いがあった。
+    // 有効化はkernel_mainのsched_start直前(daifclr)で行う。
 }
 
 unsigned long timer_ticks(void)

@@ -35,26 +35,46 @@
 #define TAG_SET_PIXEL_ORDER  0x00048006
 #define TAG_ALLOCATE         0x00040001
 #define TAG_GET_PITCH        0x00040008
+#define TAG_SET_VIRT_OFFSET  0x00048009
 #define TAG_LAST             0
 
 // 依頼文を入れる箱。16バイト境界にそろえる決まりがある。
-volatile unsigned int __attribute__((aligned(16))) mbox[36];
+volatile unsigned int __attribute__((aligned(16))) mbox[48];
 
 // GPU に依頼を送って、返事が来たら 1（成功）を返す
+static void mbox_cache_clean(void)
+{
+    unsigned long a = (unsigned long)&mbox;
+    unsigned long end = a + sizeof(mbox);
+    for (; a < end; a += 64)
+        __asm__ volatile("dc civac, %0" :: "r"(a));
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static int mbox_call(unsigned char ch)
 {
     unsigned int r = (unsigned int)(((unsigned long)&mbox) & ~0xF) | (ch & 0xF);
+    unsigned int n;
 
-    while (*MBOX_STATUS & MBOX_FULL) {
-    }
+    mbox_cache_clean();
+    n = 200000; // next17: 実機MMIO読みは遅い。2M回だと無応答時に分単位で止まって見える
+    while ((*MBOX_STATUS & MBOX_FULL) && n > 0)
+        n--;
+    if (n == 0)
+        return 0;
     *MBOX_WRITE = r;
 
-    for (;;) {
-        while (*MBOX_STATUS & MBOX_EMPTY) {
+    n = 200000; // next17: 実機MMIO読みは遅い。2M回だと無応答時に分単位で止まって見える
+    while (n > 0) {
+        if (!(*MBOX_STATUS & MBOX_EMPTY)) {
+            if (*MBOX_READ == r) {
+                mbox_cache_clean();
+                return mbox[1] == 0x80000000;
+            }
         }
-        if (*MBOX_READ == r)
-            return mbox[1] == 0x80000000;
+        n--;
     }
+    return 0;   // タイムアウト（無限待ちで虹色のまま止まらない）
 }
 
 // ボード固有のシリアル番号（display.h の宣言に対応）
@@ -101,7 +121,7 @@ static unsigned int fb_w, fb_h;
 
 static int fb_init(unsigned int width, unsigned int height)
 {
-    mbox[0] = 35 * 4;
+    mbox[0] = 40 * 4;
     mbox[1] = MBOX_REQUEST;
 
     mbox[2] = TAG_SET_PHYSICAL;
@@ -116,36 +136,51 @@ static int fb_init(unsigned int width, unsigned int height)
     mbox[10] = width;
     mbox[11] = height;
 
-    mbox[12] = TAG_SET_DEPTH;
-    mbox[13] = 4;
-    mbox[14] = 4;
-    mbox[15] = 32;
+    // next10: 仮想オフセットを明示的に 0,0 に固定する。
+    // 前の画面（虹色スプラッシュ等）のオフセットが残ると、
+    // チェックポイントの位置がずれて段階判定が壊れる。
+    mbox[12] = TAG_SET_VIRT_OFFSET;
+    mbox[13] = 8;
+    mbox[14] = 8;
+    mbox[15] = 0;
+    mbox[16] = 0;
 
-    mbox[16] = TAG_SET_PIXEL_ORDER;
-    mbox[17] = 4;
+    mbox[17] = TAG_SET_DEPTH;
     mbox[18] = 4;
-    mbox[19] = 1;   // RGB の並び
+    mbox[19] = 4;
+    mbox[20] = 32;
 
-    mbox[20] = TAG_ALLOCATE;
-    mbox[21] = 8;
-    mbox[22] = 8;
-    mbox[23] = 4096;
-    mbox[24] = 0;
+    mbox[21] = TAG_SET_PIXEL_ORDER;
+    mbox[22] = 4;
+    mbox[23] = 4;
+    mbox[24] = 0;   // next15: BGRバイト順。uint32では0x00RRGGBBになり色定数と一致する（旧:1=RGB順で赤青が入れ替わり、橙が空色に見えていた）
 
-    mbox[25] = TAG_GET_PITCH;
-    mbox[26] = 4;
-    mbox[27] = 4;
-    mbox[28] = 0;
+    mbox[25] = TAG_ALLOCATE;
+    mbox[26] = 8;
+    mbox[27] = 8;
+    mbox[28] = 4096;
+    mbox[29] = 0;
 
-    mbox[29] = TAG_LAST;
+    mbox[30] = TAG_GET_PITCH;
+    mbox[31] = 4;
+    mbox[32] = 4;
+    mbox[33] = 0;
+
+    mbox[34] = TAG_LAST;
 
     if (!mbox_call(MBOX_CHAN_PROP))
         return 0;
-    if (mbox[15] != 32 || mbox[24] == 0)
+    if (mbox[20] != 32 || mbox[29] == 0)
         return 0;
 
-    pitch = mbox[28];
-    lfb = (unsigned char *)(unsigned long)(mbox[23] & 0x3FFFFFFF);
+    pitch = mbox[33];
+    // next19: pitch妥当性検証。異常値のままflushするとFB範囲外へ書き、
+    // バス/GPU状態を壊して後続描画で止まる経路がある。
+    if (pitch < width * 4 || (unsigned long)pitch * height > mbox[29])
+        pitch = width * 4;
+    if ((unsigned long)pitch * height > mbox[29])
+        return 0;
+    lfb = (unsigned char *)(unsigned long)(mbox[28] & 0x3FFFFFFF);
     fb_w = width;
     fb_h = height;
     return 1;
@@ -181,11 +216,22 @@ static void flush(void)
 static void flush_region(int x0, int y0, int x1, int y1)
 {
     int x, y;
+    // next18: FBが1920x1080未満のとき固定座標のまま写すと
+    // FB範囲外(GPUメモリ)へ書いてしまう。必ず画面内に丸める。
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)fb_w) x1 = (int)fb_w;
+    if (y1 > (int)fb_h) y1 = (int)fb_h;
+    if (x1 <= x0 || y1 <= y0) return;
+    // next11: 64ビット単位（2ピクセルずつ）で写し、FB書き込み回数を半分に
     for (y = y0; y < y1; y++) {
-        unsigned int *dst = (unsigned int *)(lfb + (unsigned int)y * pitch) + x0;
-        unsigned int *src = &backbuf[(unsigned int)y * fb_w + (unsigned int)x0];
-        for (x = x0; x < x1; x++)
+        unsigned long *dst = (unsigned long *)((unsigned int *)(lfb + (unsigned int)y * pitch) + x0);
+        unsigned long *src = (unsigned long *)&backbuf[(unsigned int)y * fb_w + (unsigned int)x0];
+        for (x = x0; x + 1 < x1; x += 2)
             *dst++ = *src++;
+        // next20: 幅が奇数でも右端1列を残さない（全画面flush用）
+        if (x < x1)
+            ((unsigned int *)dst)[0] = ((unsigned int *)src)[0];
     }
 }
 
@@ -443,6 +489,8 @@ static const struct palette palettes[4] = {
 static const char *saved_name;
 static unsigned long saved_seed;
 static int fb_ready;   // フレームバッファの準備ができたか（panic 用）
+static volatile int g_stage;  // next16: 起動段階（panic表示用）
+void display_set_stage(int stage) { g_stage = stage; }
 
 // シェルで打たれたコマンド（画面の隅に出す）
 static char shell_line[48];
@@ -519,7 +567,10 @@ static void draw_face(struct rng *rng, int cx, int cy, int R,
     }
 }
 
-// コア0 のフレーム：画面左側に本体の顔＋名前などを描く
+// コア0 のフレーム：FB実解像度の全画面に本体の顔＋名前などを描く
+// next20: 旧レイアウトは左1280px固定で、1920px幅では右640pxが
+// 余白になっていた（右側はコア1〜3用だったが現在Core0単独）。
+// 背景・星・中心・文字位置をfb_w/fb_hに比例させ、右余白をなくす。
 static void render_main(unsigned long tick)
 {
     const unsigned int WHITE = 0x00FFFFFF;
@@ -527,7 +578,10 @@ static void render_main(unsigned long tick)
     const unsigned int STAR = 0x00445566;
     const struct palette *pal;
     struct rng rng;
-    int cx = 620, cy = 400;
+    int W = (int)fb_w, H = (int)fb_h;
+    int cx = W / 2, cy = H * 400 / 1080;
+    int name_scale = H >= 1000 ? (W >= 1600 ? 16 : 13) : (H >= 650 ? 9 : 6);
+    int sub_scale = H >= 650 ? 3 : 2;
     int R, i;
     unsigned int temp_mc = 0;
     int temp_ok = 0, sweat, hot;
@@ -554,23 +608,25 @@ static void render_main(unsigned long tick)
     sweat = temp_ok && temp_mc >= 45000;
     hot = temp_ok && temp_mc >= 65000;
 
-    // 自分の担当エリア（左側）の背景を塗り直す
-    fill_gradient_region(0, 0, 1280, 1080, pal->bg_top, pal->bg_bottom);
+    // 全画面の背景を塗り直す
+    fill_gradient_region(0, 0, W, H, pal->bg_top, pal->bg_bottom);
 
-    // 星空のような点々
+    // 星空のような点々（全幅に散らす。個数は顔の種を変えないよう固定）
     for (i = 0; i < 110; i++) {
-        int x = (int)rng_range(&rng, 1240);
-        int y = (int)rng_range(&rng, 760);
+        int x = (int)rng_range(&rng, (unsigned int)(W > 40 ? W - 40 : W));
+        int y = (int)rng_range(&rng, (unsigned int)(H * 760 / 1080));
         int r = 1 + (int)rng_range(&rng, 2);
         fill_circle(x, y, r, STAR);
     }
 
-    // 顔の大きさは種で決まる
-    R = 170 + (int)rng_range(&rng, 70);
+    // 顔の大きさは種で決まる（縦解像度に比例。横に伸ばすと上下にはみ出す）
+    R = (170 + (int)rng_range(&rng, 70)) * H / 1080;
+    if (R < 40)
+        R = 40;
     draw_face(&rng, cx, cy, R, pal, tick, sweat, hot, 5, 2);
 
     // OS名
-    draw_centered_at(cx, 780, saved_name, WHITE, 13);
+    draw_centered_at(cx, H * 780 / 1080, saved_name, WHITE, name_scale);
 
     // 種（＝ボードの番号）を16進数で表示する。「この顔のDNA」の表示。
     seed_line[0] = 'S';
@@ -581,8 +637,8 @@ static void render_main(unsigned long tick)
     for (i = 0; i < 16; i++)
         seed_line[5 + i] = hexd[(saved_seed >> (60 - i * 4)) & 0xF];
     seed_line[21] = '\0';
-    draw_centered_at(cx, 915, seed_line, GRAY, 3);
-    draw_centered_at(cx, 965, "GENERATIVE BOOT ART - ONE OF ONE", pal->acc[2], 3);
+    draw_centered_at(cx, H * 915 / 1080, seed_line, GRAY, sub_scale);
+    draw_centered_at(cx, H * 965 / 1080, "GENERATIVE BOOT ART - ONE OF ONE", pal->acc[2], sub_scale);
 
     // CPU の温度（読めたときだけ、画面下に小さく出す）
     if (temp_ok) {
@@ -599,7 +655,7 @@ static void render_main(unsigned long tick)
         tline[7] = (char)('0' + frac);
         tline[8] = 'C';
         tline[9] = '\0';
-        draw_centered_at(cx, 1012, tline, pal->acc[3], 2);
+        draw_centered_at(cx, H * 1012 / 1080, tline, pal->acc[3], 2);
     }
 
     // 左下にティック数（タイマが生きている証拠）
@@ -614,20 +670,26 @@ static void render_main(unsigned long tick)
         v /= 10;
     }
     tick_line[10] = '\0';
-    draw_string(24, 1024, tick_line, GRAY, 2);
+    draw_string(24, H * 1024 / 1080, tick_line, GRAY, 2);
 
     // シェルで打たれた最新のコマンドを、ティックの上に小さく出す
     if (shell_line[0])
-        draw_string(24, 988, shell_line, pal->acc[3], 2);
+        draw_string(24, H * 988 / 1080, shell_line, pal->acc[3], 2);
 
-    // 自分の担当エリアだけ画面へ
-    flush_region(0, 0, 1280, 1080);
+    // 全画面を画面へ
+    flush_region(0, 0, W, H);
 }
 
-// コア1〜3 のフレーム：画面右側の自分の段に、小さい顔を描く。
-// 種にコア番号を混ぜるので、コアごとに違う顔になる。
+// コア1〜3 のフレーム：旧レイアウトでは画面右側の自分の段に小さい顔を描いた。
+// next20: メインアートが全画面になったため、右段への描画は
+// 全画面アートと競合する。secondary coreは現在無効（next12）なので、
+// 再有効化するまでは描画しない（レイアウト再設計時に復活させる）。
 void display_mini_frame(int core, unsigned long tick)
 {
+    (void)core;
+    (void)tick;
+    return;
+#if 0
     const unsigned int GRAY = 0x008899AA;
     const struct palette *pal;
     struct rng rng;
@@ -658,22 +720,59 @@ void display_mini_frame(int core, unsigned long tick)
     draw_string(1300, y0 + 14, label, GRAY, 2);
 
     flush_region(1280, y0, 1920, y0 + 360);
+#endif
 }
 
 // 初期化＋最初のフレーム
+// 起動段階チェックポイント：先にフレームバッファを確保して単色で塗る。
+// 止まった段階が画面色で分かる（緑=mailbox成功、シアン=UART後、
+// 青=MMU後、マゼンタ=シリアル取得後）。
+static int fb_allocated;
+int display_checkpoint_at(unsigned int color, int seg)
+{
+    unsigned int x, y;
+    if (!fb_allocated) {
+        if (!fb_init(1920, 1080) && !fb_init(1280, 720) && !fb_init(640, 480))
+            return 0;
+        fb_allocated = 1;
+    }
+    // next7: 64ビット単位（2ピクセルずつ）で塗る。非キャッシュ領域への
+    // 書き込み回数を半分にする。
+    {
+        // next10: seg位置は実機で判定が壊れたため使わない。
+        // 左上バンドを最後の段階色で上書きする（色＝段階）。
+        unsigned long pair = ((unsigned long)color << 32) | color;
+        unsigned int bw = fb_w / 2, bh = fb_h / 6;
+        unsigned int x0 = 0;
+        (void)seg;
+        unsigned int eff_pitch = pitch;
+        if (eff_pitch < fb_w * 4 || eff_pitch > 32768)
+            eff_pitch = fb_w * 4;
+        for (y = 0; y < bh; y++) {
+            unsigned long *dst = (unsigned long *)(lfb + y * eff_pitch) + x0 / 2;
+            for (x = 0; x + 1 < bw; x += 2)
+                *dst++ = pair;
+        }
+        __asm__ volatile("" ::: "memory"); // next19: FB完了待ち(dsb sy)をしない
+    }
+    return 1;
+}
+
 int display_init(const char *os_name, unsigned long seed)
 {
-    if (!fb_init(1920, 1080))
+    if (!fb_allocated && !fb_init(1920, 1080))
         return 0;
+    fb_allocated = 1;
     saved_name = os_name;
     saved_seed = seed;
     fb_ready = 1;
 
-    // まず全体を地の色で塗って画面に出す（右側はコア達が後で描く）
-    fill_gradient(0x00050810, 0x000A1420);
-    flush();
-
-    render_main(0);
+    // next18: 全画面グラデーション+flushは非キャッシュで数百万回
+    // アクセスし実機で秒単位かかる。render_mainが左側を描くので、
+    // 右側だけ地の色を塗って済ませる。
+    // next19: 起動アート描画はここではしない。全画面flushが
+    // seg8到達前にバスを飽和させる経路を消す。アートは
+    // display_frame(0)で描く。
     return 1;
 }
 
@@ -695,8 +794,11 @@ void display_panic(unsigned long elr, unsigned long esr, unsigned long far)
     char line[24];
     int i, cx = 960, cy = 360;
 
-    if (!fb_ready)
+    // next16: display_init前(fb_ready=0)でも、FB確保済みなら情報を出す。
+    // 旧版は赤帯だけで、例外の種類も場所も分からなかった。
+    if (!fb_allocated)
         return;
+    (void)fb_ready;
 
     // 暗い赤の背景
     fill_gradient(0x00180000, 0x003D0000);
@@ -713,8 +815,22 @@ void display_panic(unsigned long elr, unsigned long esr, unsigned long far)
     // 口は真一文字（困った顔）
     fill_rect(cx - 60, cy + 95, 120, 9, WHITE);
 
-    draw_centered(620, "PANIC", RED, 12);
-    draw_centered(770, "TANA-OS HIT AN EXCEPTION", WHITE, 3);
+    draw_centered(300, "PANIC", RED, 12);
+    {
+        // next16: 段階番号とESRのEC(例外クラス)を大きく出す
+        char sline[24];
+        const char *p = "STAGE ";
+        int n = 0;
+        while (*p) sline[n++] = *p++;
+        if (g_stage >= 10) sline[n++] = (char)('0' + g_stage / 10);
+        sline[n++] = (char)('0' + g_stage % 10);
+        p = "  EC ";
+        while (*p) sline[n++] = *p++;
+        sline[n++] = hexd[((esr >> 26) >> 4) & 0xF];
+        sline[n++] = hexd[(esr >> 26) & 0xF];
+        sline[n] = '\0';
+        draw_centered(430, sline, WHITE, 6);
+    }
 
     // 例外の情報（どこで・なぜ落ちたかの手がかり）
     {
@@ -730,9 +846,110 @@ void display_panic(unsigned long elr, unsigned long esr, unsigned long far)
             for (i = 0; i < 16; i++)
                 line[4 + i] = hexd[(vals[k] >> (60 - i * 4)) & 0xF];
             line[20] = '\0';
-            draw_centered(850 + k * 45, line, GRAY, 2);
+            draw_centered(540 + k * 70, line, WHITE, 4);
         }
     }
 
     flush();
+}
+
+int display_checkpoint(unsigned int color)
+{
+    return display_checkpoint_at(color, 0);
+}
+
+// next14: 段階マーカー。帯の下(y=240)に横並びの小さい四角。
+// fb_wが1280でも見える位置にし、塗り量を最小化する。
+void display_marker(unsigned int color, int slot)
+{
+    // next18: 位置・大きさを画面サイズ比例にする。
+    // 旧版は固定座標(x=slot*140,y=240)で、FBが640x480だと
+    // slot6/7が画面外になりマーカー自体が見えなかった。
+    unsigned int x, y;
+    unsigned int mw = fb_w / 10, mh = fb_h / 18;
+    unsigned int x0 = (unsigned int)slot * (fb_w / 8);
+    unsigned int y0 = fb_h / 4;
+    unsigned int eff_pitch = pitch;
+    if (!fb_allocated)
+        return;
+    if (eff_pitch < fb_w * 4 || eff_pitch > 32768)
+        eff_pitch = fb_w * 4;
+    for (y = 0; y < mh && y0 + y < fb_h; y++) {
+        unsigned int *dst = (unsigned int *)(lfb + (y0 + y) * eff_pitch) + x0;
+        for (x = 0; x < mw && x0 + x < fb_w; x++)
+            dst[x] = color;
+    }
+    __asm__ volatile("" ::: "memory"); // next19: dsb sy待ちをしない
+}
+
+// next18: FB情報を直接FBへ文字で出す（写真で読める診断）。
+// バックバッファ経由の起動アートが見えない実機でも、
+// 解像度とpitchが分かれば切り分けが一気に進む。
+static void fb_direct_char(int x, int y, char c, unsigned int color, int scale)
+{
+    const char *glyph = font8x8_basic[(unsigned char)c];
+    unsigned int eff_pitch = pitch;
+    int row, col, dx, dy;
+    if (eff_pitch < fb_w * 4 || eff_pitch > 32768)
+        eff_pitch = fb_w * 4;
+    for (row = 0; row < 8; row++) {
+        unsigned char bits = (unsigned char)glyph[row];
+        for (col = 0; col < 8; col++) {
+            if (!(bits & (1 << col)))
+                continue;
+            for (dy = 0; dy < scale; dy++)
+                for (dx = 0; dx < scale; dx++) {
+                    int px = x + col * scale + dx;
+                    int py = y + row * scale + dy;
+                    if (px >= 0 && py >= 0 && px < (int)fb_w && py < (int)fb_h)
+                        *(unsigned int *)(lfb + (unsigned int)py * eff_pitch + (unsigned int)px * 4) = color;
+                }
+        }
+    }
+}
+
+void display_fb_info(void)
+{
+    char buf[40];
+    int n = 0, i;
+    unsigned int vals[3];
+    const char *labels[3] = { "FB ", "x", " P" };
+    if (!fb_allocated)
+        return;
+    vals[0] = fb_w; vals[1] = fb_h; vals[2] = pitch;
+    for (i = 0; i < 3; i++) {
+        const char *p = labels[i];
+        unsigned int v = vals[i];
+        char tmp[12]; int t = 0;
+        while (*p) buf[n++] = *p++;
+        if (v == 0) tmp[t++] = (char)48;
+        while (v > 0) { tmp[t++] = (char)(48 + v % 10); v /= 10; }
+        while (t > 0) buf[n++] = tmp[--t];
+    }
+    buf[n] = 0;
+    {
+        int scale = fb_w >= 1280 ? 6 : 3;
+        int x = 16, y = (int)(fb_h / 4 + fb_h / 18 + 24);
+        for (i = 0; buf[i]; i++) {
+            fb_direct_char(x, y, buf[i], 0x00FFFFFF, scale);
+            x += 9 * scale;
+        }
+    }
+    __asm__ volatile("" ::: "memory"); // next19: dsb sy待ちをしない
+}
+
+// next14: FB先頭付近へ1ピクセル書いてdsb後に読み戻す検証。
+// 戻り値 1=読み戻し一致（FBアドレス/pitch正常）、0=不一致。
+int display_fb_probe(void)
+{
+    unsigned int eff_pitch = pitch;
+    volatile unsigned int *px;
+    if (!fb_allocated)
+        return 0;
+    if (eff_pitch < fb_w * 4 || eff_pitch > 32768)
+        eff_pitch = fb_w * 4;
+    px = (volatile unsigned int *)(lfb + 400 * eff_pitch);
+    *px = 0x00FF00FF;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return *px == 0x00FF00FF;
 }

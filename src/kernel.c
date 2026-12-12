@@ -30,6 +30,7 @@ extern void secondary_entry(void);
 
 // 起動したコアの印（コア自身が 1 にする）
 static volatile int core_online[4];
+static volatile int g_art_ready; // next9: 二次コア描画は本体ループ開始後
 
 // 起動アートの種（シェルの seed コマンドでも使う）
 static unsigned long g_seed;
@@ -41,6 +42,13 @@ static unsigned long g_boot_count;
 // 原因の手がかりをシリアルに出し、クラッシュ画面を描いて止まる。
 void panic_c(unsigned long elr, unsigned long esr, unsigned long far)
 {
+    static int in_panic;
+    // 表示初期化前でも例外が見えるように、まず画面を赤にする。
+    // 再帰panic（panic中のuart_putsで再度例外）でも止まらないよう一度だけ。
+    if (!in_panic) {
+        in_panic = 1;
+        display_checkpoint(0x00C00000);      // 赤: 例外発生
+    }
     uart_puts("\nPANIC: exception\nELR: ");
     uart_puthex(elr);
     uart_puts("\nESR: ");
@@ -132,6 +140,7 @@ static void shell_exec(const char *line)
         uart_putc('\n');
     } else if (str_eq(line, "temp")) {
         int tok;
+        display_set_stage(6);
         unsigned int tmc = board_temp_milli(&tok);
         if (tok) {
             uart_puts("cpu temp: ");
@@ -324,16 +333,34 @@ static void shell_feed(char c)
 }
 
 // boot.S から呼ばれる入口
+// next7: 待ちはレジスタだけで回す。旧版は volatile 変数（スタック）を
+// 3000万回読み書きしており、MMU後の通常メモリは非キャッシュ属性のため
+// 実機では1回ごとにDRAM往復になり、青のまま分単位で止まって見えた。
+// レジスタループならメモリに触れず、約0.2秒で終わる。
+static void ckpt_delay(void){
+    unsigned long n = 3000000UL; // next18: 待ちは短く（止まって見える要因を消す）
+    __asm__ volatile("1: subs %0, %0, #1; b.ne 1b" : "+r"(n));
+}
 void kernel_main(void)
 {    unsigned long serial, seed;
     unsigned long last;
 
+    // 段階チェックポイント（止まったら最後の色で段階が分かる）
+    display_set_stage(1);
+    display_checkpoint(0x0000C000);          // 緑: mailbox+FB確保 成功
+    display_set_stage(2);
     uart_init();   // 受信割り込みの準備（最初の出力より前に）
+    display_checkpoint(0x00C0C000);          // 黄: UART初期化 成功（送信前）
+    uart_putc('X');                          // ロック無しの1文字送信テスト
+    display_checkpoint(0x00FFFFFF);          // 白: uart_putc 成功（ロック前）
     uart_puts(OS_NAME " booting on AArch64...\n");
+    display_checkpoint(0x0000C0C0);          // シアン: UART初期化+送信 成功
 
     // 仮想メモリを ON にする（この後は全部ページテーブル経由のアクセス）
+    display_set_stage(3);
     mmu_init();
     uart_puts("mmu: ON\n");
+    display_checkpoint(0x000000C0); ckpt_delay(); // 青: MMU有効化 成功
 #ifdef MMU_TEST
     // テスト用：テーブルに無いアドレスを触って、例外になるか確かめる
     *(volatile unsigned long *)0x8000000000UL = 1;
@@ -341,10 +368,10 @@ void kernel_main(void)
 #endif
 
     // このボードだけの番号を読む。これが起動アートの「種」になる。
+    display_checkpoint(0x006600FF); ckpt_delay(); // 紫青: serial取得 直前
+    display_set_stage(4);
     serial = board_serial();
-    uart_puts("board serial: ");
-    uart_puthex(serial);
-    uart_putc('\n');
+    display_checkpoint(0x00FF00FF); ckpt_delay(); // 明マゼンタ: serial取得 完了
 
     // 種の決め方：
     //   テスト時（make SEED=...）は指定された値を使う。
@@ -359,79 +386,80 @@ void kernel_main(void)
         seed = 0x74616E612D4F53ULL;   // "tana-OS" の文字コード
     g_seed = seed;
 
-    uart_puts("art seed: ");
-    uart_puthex(seed);
-    uart_putc('\n');
 
+    display_checkpoint(0x00C000C0); ckpt_delay(); // マゼンタ: シリアル取得 成功
+    display_set_stage(5);
     if (!display_init(OS_NAME, seed)) {
         uart_puts("HDMI framebuffer: FAILED\n");
+        display_checkpoint(0x00C00000);      // 赤: FB確保失敗
         while (1) {
         }
     }
     uart_puts("HDMI framebuffer: OK\n");
+    display_checkpoint_at(0x00FF8000, 8); // 橙 seg8（next18: 直後に遅延を入れない）
+    display_marker(0x00FFFFFF, 0);        // 白マーカー: seg8塗りから戻った証拠
+    display_fb_info();                    // 解像度とpitchを画面に文字で出す
 
-    // CPU の温度をログに出す（顔の表情にも使っている値）
-    {
-        int tok;
-        unsigned int tmc = board_temp_milli(&tok);
-        if (tok) {
-            uart_puts("cpu temp: ");
-            uart_putdec(tmc / 1000);
-            uart_putc('.');
-            uart_putc((char)('0' + (tmc % 1000) / 100));
-            uart_puts(" C\n");
-        } else {
-            uart_puts("cpu temp: unknown\n");
-        }
-    }
-
+    // next18: 温度mailbox+UARTログはこの窓から外した（温度は起動アート内でも取得済み）。
+    // seg8〜timer_initの間にmailbox/UART/遅延を挟まない。
+    display_marker(0x0000FF80, 1);         // 春緑マーカー: timer直前
+    display_checkpoint_at(0x0000FF80, 8); // 春緑: timer直前
     // タイマ割り込み開始（100ミリ秒ごとにティックが進む）
+    display_set_stage(7);
     timer_init();
     uart_puts("timer: OK\n");
+    display_checkpoint_at(0x008000FF, 9); ckpt_delay(); // 紫 seg9
 
     // 起動ジングル（種から作る3音）。QEMU では鳴らない（実機のみ）。
+    display_set_stage(8);
     pwm_init();
     pwm_jingle(g_seed);
     uart_puts("pwm: jingle played (real hardware only)\n");
+    display_checkpoint_at(0x00FF0080, 10); ckpt_delay(); // ピンク seg10
 
     // 寝ているコア1〜3を起こす。
     // スピンテーブルは 0xD8 から8バイトずつ並んでいて、
     // 0xD8=コア0、0xE0=コア1、0xE8=コア2、0xF0=コア3 の行き先入れ。
-    *(volatile unsigned long *)0xE0 = (unsigned long)secondary_entry;
-    *(volatile unsigned long *)0xE8 = (unsigned long)secondary_entry;
-    *(volatile unsigned long *)0xF0 = (unsigned long)secondary_entry;
-    __asm__ volatile("sev");
-    {
-        // 全員そろうか、2秒（20ティック）だけ待つ
-        unsigned long start = timer_ticks();
-        while (timer_ticks() - start < 20) {
-            if (core_online[1] && core_online[2] && core_online[3])
-                break;
-        }
-        uart_puts("cores online: 0");
-        if (core_online[1])
-            uart_puts(" 1");
-        if (core_online[2])
-            uart_puts(" 2");
-        if (core_online[3])
-            uart_puts(" 3");
-        uart_putc('\n');
+    // next12: Core 0単独起動（チャッピーの見立てによる最優先切り分け）。
+    // secondary core起動自体を無効化し、SMP競合・WFE待機・
+    // 二次コアのスタック破壊をまとめて除外する。
+    if (0) {
+        *(volatile unsigned long *)0xE0 = (unsigned long)secondary_entry;
+        *(volatile unsigned long *)0xE8 = (unsigned long)secondary_entry;
+        *(volatile unsigned long *)0xF0 = (unsigned long)secondary_entry;
+        __asm__ volatile("sev");
     }
+    uart_puts("cores online: 0 (next12 core0 only)\n");
 
     // メモリ管理の初期化（kmalloc が使えるようになる）
+    display_set_stage(9);
     heap_init();
     uart_puts("heap: OK\n");
+    display_checkpoint_at(0x0080FF00, 11); ckpt_delay(); // 黄緑 seg11
 
     // スケジューラ：数えるだけのタスクを2つ作って切り替え開始。
     // 本体（この流れ）はタスク0「shell」として動き続ける。
+    display_set_stage(10);
     sched_init();
     sched_create(task_counter_a, "counter-a");
     sched_create(task_counter_b, "counter-b");
-    sched_start();
+    // next8: sched_start は SD段階の後（空色で止まる問題の切り分け）
     uart_puts("sched: OK\n");
+    // next13: 空色を塗る前にIRQをマスクする。空色〜茶の間には
+    // 命令がほぼ無く、停止は空色塗りの中か、その最中の割り込み。
+    // マスクして進めば割り込み経路、止まれば塗り/戻り/スタック側。
+    // next14: 大きな帯塗り(86k回FB書き込み)をやめ、小マーカーで段階表示。
+    // 塗り量が原因ならこれで起動アートまで進む。
+    display_marker(0x0000FF00, 0);         // 緑: sched_init完了
+    display_marker(display_fb_probe() ? 0x0000FF00 : 0x00FF0000, 1); // FB検証 緑=正常/赤=異常
+    __asm__ volatile("msr daifset, #2");
+    display_marker(0x000080FF, 2);         // 空色: daifset後
 
-    // SDカードとファイルシステムの初期化
-    if (sd_init()) {
+    // next10: SD段階は一旦スキップして起動アート到達を証明する。
+    // next9は空色（sched_init完了）の次で止まっており、SD初期化が
+    // 最有力。SDは後でタイムアウト付きで戻す。
+    display_marker(0x00804000, 3);         // 茶: SD段階 直前
+    if (0 && sd_init()) {
         uart_puts("sd: OK\n");
         if (fat_init()) {
             uart_puts("fat: OK\n");
@@ -463,9 +491,8 @@ void kernel_main(void)
                         bcstr[len++] = rev[--rn];
                     bcstr[len++] = '\n';
                 }
-                fat_write_file("BOOTCNT.TXT",
-                               (const unsigned char *)bcstr,
-                               (unsigned long)len);
+                (void)bcstr; (void)len;
+                // next5: FAT破損再発防止のため BOOTCNT 書き戻しは無効化
                 uart_puts("boot count: ");
                 uart_putdec(g_boot_count);
                 uart_putc('\n');
@@ -474,10 +501,20 @@ void kernel_main(void)
             uart_puts("fat: FAILED\n");
         }
     } else {
-        uart_puts("sd: FAILED\n");
+        // next11: 窓の中のuart_puts（ロック+送信待ち）を外す
     }
 
-    // シェルのプロンプトを出して、入力待ちに入る
+    display_marker(0x00808080, 4);         // 灰: SD段階 完了
+    // next10: プリエンプション開始前に起動アートを1枚描く。
+    // 二次コア描画は競合切り分けのため次版まで待たせる。
+    display_set_stage(11);
+    display_frame(0);
+    display_marker(0x00FFFFFF, 5);         // 白: アート描画から戻った
+    g_art_ready = 1; // next11: next10で立て忘れていた。二次コア解放
+    __asm__ volatile("sev");
+    __asm__ volatile("msr daifclr, #2");   // next13: ここでIRQ再開
+    display_set_stage(12);
+    sched_start();
     uart_puts("tana> ");
 
     // 本体ループ：ティックが進んだら、その時刻のアートを描く
@@ -510,6 +547,7 @@ void secondary_main(unsigned long core)
     unsigned long last;
 
     core_online[core] = 1;
+    while (!g_art_ready) { __asm__ volatile("wfe"); } // next11: 非キャッシュ変数のタイトループでバスを塞がない
     display_mini_frame((int)core, 0);
 
     last = timer_ticks();

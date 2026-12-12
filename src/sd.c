@@ -5,6 +5,7 @@
 // （CMD0/CMD8/ACMD41…）→ 高速に切り替えて、ブロック読み書き。
 // ブロックは 512 バイト単位。カード側は SDHC（ブロック番地）前提。
 
+#include "display.h"
 #define EMMC_BASE 0x3F300000UL
 
 #define REG(off) (*(volatile unsigned int *)(EMMC_BASE + (off)))
@@ -72,9 +73,9 @@ unsigned int sd_dbg_int, sd_dbg_status;
 // 少し待つ（大雑把な空回し）
 static void wait_cycles(int n)
 {
-    volatile int i;
-    for (i = 0; i < n; i++) {
-    }
+    // next9: volatileメモリ往復をやめレジスタで回す
+    unsigned long v = (unsigned long)n;
+    __asm__ volatile("1: subs %0, %0, #1; b.ne 1b" : "+r"(v));
 }
 
 // コマンドが送れる状態になるまで待つ
@@ -164,6 +165,7 @@ int sd_init(void)
     if (!sd_set_clock(400000))
         return 0;
 
+    display_checkpoint_at(0x00FFFF00, 15); // 黄 seg15: SD clock OK
     // CMD0：カードを初期状態へ
     if (!sd_cmd(CMD(0, RESP_NONE, 0), 0, 0))
         return 0;
@@ -178,7 +180,7 @@ int sd_init(void)
     // （ACMD は CMD55 の直後に送る決まり）
     // 返事の bit30（CCS）が番地の方式を教えてくれる：
     //   1 = ブロック番地（SDHC）、0 = バイト番地（SDSC）
-    t = 200000;
+    t = 20000; // next9: 上限を有限に（旧200000×待ちで長時間化）
     for (;;) {
         unsigned int ocr;
         if (!sd_cmd(CMD(55, RESP_SHORT, 0), 0, 0))
@@ -265,6 +267,10 @@ int sd_read_block(unsigned int lba, unsigned char *buf)
 
 int sd_write_block(unsigned int lba, const unsigned char *buf)
 {
+    // next5: FAT破損の再発防止。実機検証中はSD書き込みを全面無効化。
+    (void)lba; (void)buf;
+    return 0;
+#if 0
     const unsigned int *words = (const unsigned int *)buf;
     int i, t;
 
@@ -291,4 +297,6 @@ int sd_write_block(unsigned int lba, const unsigned char *buf)
     while (!(EMMC_INTERRUPT & (INT_DATA_DONE | INT_ERR)) && t > 0)
         t--;
     return t > 0 && !(EMMC_INTERRUPT & INT_ERR);
+}
+#endif
 }

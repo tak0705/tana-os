@@ -19,6 +19,7 @@ static unsigned int root_cluster; // ルートディレクトリの先頭クラ�
 static unsigned int nfats;        // FAT の個数（書き込みは全部に反映する）
 static unsigned int fat_sectors;  // FAT 1個の大きさ（セクタ数）
 static int fat_ready;
+static int guard;
 
 static unsigned short rd16(const unsigned char *p)
 {
@@ -51,7 +52,7 @@ int fat_init(void)
     unsigned char *b = sector;
     unsigned int fatsz;
 
-    fat_ready = 0;
+    fat_ready = 0; guard = 0;
 
     // MBR：先頭ブロック。パーティション1の開始位置を読む。
     if (!sd_read_block(0, b))
@@ -106,7 +107,7 @@ int fat_dir_entry(int idx, char *name_out, unsigned long *size,
         return 0;
 
     // ルートディレクトリのクラスタを順にたどる
-    for (cl = root_cluster; cl < 0x0FFFFFF8; cl = fat_next(cl)) {
+    for (cl = root_cluster; cl >= 2 && cl < 0x0FFFFFF8; cl = fat_next(cl)) { if (++guard > 4096) return 0;
         unsigned int s, j;
         for (s = 0; s < spc; s++) {
             if (!sd_read_block(cluster_lba(cl) + s, sector))
@@ -169,7 +170,7 @@ long fat_load(const char *name, unsigned char *buf, unsigned long max)
     to_83(name, want);
 
     // ルートから名前で探す
-    for (cl = root_cluster; cl < 0x0FFFFFF8 && !found; cl = fat_next(cl)) {
+    guard = 0; for (cl = root_cluster; cl >= 2 && cl < 0x0FFFFFF8 && !found; cl = fat_next(cl)) { if (++guard > 4096) return -1;
         unsigned int s, j;
         for (s = 0; s < spc && !found; s++) {
             if (!sd_read_block(cluster_lba(cl) + s, sector))
@@ -282,7 +283,7 @@ static int find_entry(const char want[11], unsigned int *sec_out,
                       unsigned int *off_out, unsigned int *cluster_out)
 {
     unsigned int cl;
-    for (cl = root_cluster; cl < 0x0FFFFFF8; cl = fat_next(cl)) {
+    for (cl = root_cluster; cl >= 2 && cl < 0x0FFFFFF8; cl = fat_next(cl)) { if (++guard > 4096) return 0;
         unsigned int s, j;
         for (s = 0; s < spc; s++) {
             unsigned int lba = cluster_lba(cl) + s;
@@ -316,7 +317,7 @@ static int find_entry(const char want[11], unsigned int *sec_out,
 static int find_free_slot(unsigned int *sec_out, unsigned int *off_out)
 {
     unsigned int cl;
-    for (cl = root_cluster; cl < 0x0FFFFFF8; cl = fat_next(cl)) {
+    for (cl = root_cluster; cl >= 2 && cl < 0x0FFFFFF8; cl = fat_next(cl)) { if (++guard > 4096) return 0;
         unsigned int s, j;
         for (s = 0; s < spc; s++) {
             unsigned int lba = cluster_lba(cl) + s;

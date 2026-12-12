@@ -10,6 +10,11 @@ unsigned int board_temp_milli(int *ok);
 
 // HDMI フレームバッファを初期化し、起動アートの最初のフレームを描く。
 // 戻り値：成功 1 / 失敗 0。
+int display_checkpoint(unsigned int color);
+int display_checkpoint_at(unsigned int color, int seg);
+void display_marker(unsigned int color, int slot);
+void display_fb_info(void);
+int display_fb_probe(void);
 int display_init(const char *os_name, unsigned long seed);
 
 // tick（100ミリ秒単位の経過）に応じたアニメーション画面を描く。
@@ -24,3 +29,5 @@ void display_set_shell_line(const char *s);
 // 例外で落ちたときに呼ばれるクラッシュ画面。
 // フレームバッファの準備ができていなければ何もしない。
 void display_panic(unsigned long elr, unsigned long esr, unsigned long far);
+// next16: 現在の起動段階を記録する（panic画面に表示）
+void display_set_stage(int stage);
